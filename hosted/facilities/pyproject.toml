@@ -1,6 +1,0 @@
-[project]
-name = "eventrelay-facilities"
-version = "0.1.0"
-description = "Power/lighting guidance and Coordinator referral. Handles trusted offers and authenticated crew replies. No safety diagnosis; synthetic demo."
-requires-python = ">=3.10,<3.14"
-dependencies = ["uagents==0.25.5", "uagents-core==0.4.12", "openai"]

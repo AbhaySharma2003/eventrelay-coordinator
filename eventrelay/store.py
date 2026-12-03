@@ -2,7 +2,8 @@
 
 All actors passed here must already be authenticated by the controller. This
 engine records crew reports; it never diagnoses a hazard or certifies a venue
-safe. The bundled event, vendors, staff and service incidents are synthetic.
+safe. Departments, locations and crew are per-event configuration (see
+configure_event); the bundled preset event is synthetic.
 """
 
 from __future__ import annotations
@@ -11,16 +12,22 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import time
 from typing import Callable
 
+from .presets import WEDDING_DEMO
 
-CATEGORIES = ("drinking_water", "audio", "cleanup", "power")
-LOCATIONS = ("Stage", "Dining Hall", "Entrance", "Washrooms")
+
 PRIORITIES = ("normal", "urgent")
 ORGANIZER = "organizer_demo"
+
+
+def slug(value: str) -> str:
+    """Stable lowercase identifier such as 'drinking_water' or 'staff_arun'."""
+    return re.sub(r"[^a-z0-9]+", "_", str(value).casefold()).strip("_")
 
 
 class StoreError(Exception):
@@ -69,7 +76,20 @@ class EventStore:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS events (
                     event_id TEXT PRIMARY KEY, name TEXT NOT NULL,
-                    organizer_id TEXT NOT NULL, synthetic INTEGER NOT NULL DEFAULT 1
+                    organizer_id TEXT NOT NULL, synthetic INTEGER NOT NULL DEFAULT 1,
+                    objective TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS departments (
+                    event_id TEXT NOT NULL REFERENCES events(event_id),
+                    department_id TEXT NOT NULL, name TEXT NOT NULL,
+                    handles TEXT NOT NULL DEFAULT '', keywords TEXT NOT NULL DEFAULT '[]',
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY(event_id, department_id)
+                );
+                CREATE TABLE IF NOT EXISTS locations (
+                    event_id TEXT NOT NULL REFERENCES events(event_id),
+                    name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '{}', position INTEGER NOT NULL,
+                    PRIMARY KEY(event_id, name)
                 );
                 CREATE TABLE IF NOT EXISTS staff (
                     staff_id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(event_id),
@@ -116,6 +136,10 @@ class EventStore:
                     PRIMARY KEY(parent_id, child_id)
                 );
             """)
+            # Older local databases predate the objective column.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+            if "objective" not in columns:
+                conn.execute("ALTER TABLE events ADD COLUMN objective TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 
@@ -252,24 +276,75 @@ class EventStore:
         result["synthetic"] = True
         return result
 
-    def seed_demo(self):
-        rows = (
-            ("drinking_water", "hospitality_demo", "Demo Hospitality (synthetic)", "Arun", "Neha"),
-            ("audio", "av_demo", "Demo AV (synthetic)", "Ravi", "Sara"),
-            ("cleanup", "housekeeping_demo", "Demo Housekeeping (synthetic)", "Meena", "Kiran"),
-            ("power", "facilities_demo", "Demo Facilities (synthetic)", "Vikram", "Pooja"),
-        )
+    def configure_event(self, event_id, name, departments, locations, crew, objective="",
+                        organizer_id=ORGANIZER, offer_timeout_seconds=None,
+                        resolution_timeout_seconds=None, synthetic=True, location_aliases=None):
+        """Create an event with its departments, locations and ranked crew.
+
+        Idempotent: re-running with the same data keeps existing rows. Crew
+        order inside a department is the offer order (first = primary).
+        """
+        event_id = _text(event_id, "event id", 120)
+        name = _text(name, "event name", 300)
+        if not departments:
+            raise StoreError("invalid_request", "Configure at least one department.")
+        if not locations:
+            raise StoreError("invalid_request", "Configure at least one location.")
+        offer = self.offer_timeout_seconds if offer_timeout_seconds is None else offer_timeout_seconds
+        follow_up = self.resolution_timeout_seconds if resolution_timeout_seconds is None else resolution_timeout_seconds
+        aliases = location_aliases or {}
+        names = {}
+        for department in departments:
+            names[department.get("department_id") or slug(department["name"])] = department["name"]
         with self._tx() as conn:
-            conn.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,1)",
-                         ("wedding-demo", "Wedding operations demonstration (synthetic)", ORGANIZER))
-            conn.execute("INSERT OR IGNORE INTO event_settings VALUES(?,?,?)",
-                         ("wedding-demo", self.offer_timeout_seconds, self.resolution_timeout_seconds))
-            for category, vendor_id, vendor_name, primary, backup in rows:
-                for rank, name in enumerate((primary, backup)):
-                    conn.execute("""INSERT OR IGNORE INTO staff
-                        (staff_id,event_id,name,category,vendor_id,vendor_name,rank) VALUES(?,?,?,?,?,?,?)""",
-                        ("staff_" + name.lower(), "wedding-demo", name, category, vendor_id, vendor_name, rank))
-        return {"event_id": "wedding-demo", "synthetic": True}
+            conn.execute("INSERT OR IGNORE INTO events(event_id,name,organizer_id,synthetic,objective) VALUES(?,?,?,?,?)",
+                         (event_id, name, organizer_id, int(bool(synthetic)), objective or ""))
+            conn.execute("INSERT OR IGNORE INTO event_settings VALUES(?,?,?)", (event_id, offer, follow_up))
+            for position, (department_id, department) in enumerate(zip(names, departments)):
+                conn.execute("""INSERT OR IGNORE INTO departments
+                    (event_id,department_id,name,handles,keywords,position) VALUES(?,?,?,?,?,?)""",
+                    (event_id, department_id, _text(department["name"], "department name", 120),
+                     department.get("handles", "") or "", _json(list(department.get("keywords", []))), position))
+            for position, location in enumerate(locations):
+                own = {key: value for key, value in aliases.items() if value == location}
+                conn.execute("INSERT OR IGNORE INTO locations(event_id,name,aliases,position) VALUES(?,?,?,?)",
+                             (event_id, _text(location, "location", 120), _json(own), position))
+            ranks = {}
+            for member in crew:
+                department_id = member["department_id"]
+                if department_id not in names:
+                    raise StoreError("unknown_category", f"Crew member {member['name']} belongs to an unknown department.")
+                rank = ranks.get(department_id, 0)
+                ranks[department_id] = rank + 1
+                conn.execute("""INSERT OR IGNORE INTO staff
+                    (staff_id,event_id,name,category,vendor_id,vendor_name,rank,available) VALUES(?,?,?,?,?,?,?,?)""",
+                    (member.get("staff_id") or "staff_" + slug(member["name"]), event_id, member["name"],
+                     department_id, department_id, names[department_id], rank, int(member.get("available", True))))
+        return {"event_id": event_id, "synthetic": bool(synthetic)}
+
+    def seed_demo(self):
+        preset = WEDDING_DEMO
+        return self.configure_event(preset["event_id"], preset["name"], preset["departments"],
+                                    preset["locations"], preset["crew"], objective=preset["objective"],
+                                    organizer_id=preset["organizer_id"],
+                                    location_aliases=preset["location_aliases"])
+
+    def event_profile(self, event_id):
+        """Departments, locations and objective that drive routing and wording."""
+        with self._tx(False) as conn:
+            event = self._event(conn, event_id)
+            departments = [{"department_id": row["department_id"], "name": row["name"],
+                            "handles": row["handles"], "keywords": json.loads(row["keywords"])}
+                           for row in conn.execute("SELECT * FROM departments WHERE event_id=? ORDER BY position",
+                                                   (event_id,))]
+            rows = conn.execute("SELECT * FROM locations WHERE event_id=? ORDER BY position", (event_id,)).fetchall()
+            aliases = {}
+            for row in rows:
+                aliases.update(json.loads(row["aliases"]))
+            return {"event_id": event_id, "name": event["name"], "objective": event["objective"],
+                    "organizer_id": event["organizer_id"], "synthetic": bool(event["synthetic"]),
+                    "departments": departments, "locations": [row["name"] for row in rows],
+                    "location_aliases": aliases}
 
     def roster(self, event_id):
         with self._tx(False) as conn:
@@ -291,10 +366,6 @@ class EventStore:
         event_id = _text(event_id, "event id", 120)
         reporter_id = _text(reporter_id, "reporter id", 200)
         summary = _text(summary, "summary")
-        if category not in CATEGORIES:
-            raise StoreError("unknown_category", "Clarify the issue category before dispatch.")
-        if location not in LOCATIONS:
-            raise StoreError("unknown_location", "Choose Stage, Dining Hall, Entrance or Washrooms.")
         if priority not in PRIORITIES:
             raise StoreError("invalid_priority", "Priority must be normal or urgent.")
         key = _text(idempotency_key, "idempotency key", 300)
@@ -303,6 +374,14 @@ class EventStore:
         timestamp = float(self._now())
         with self._tx() as conn:
             self._event(conn, event_id)
+            if not isinstance(category, str) or conn.execute(
+                    "SELECT 1 FROM departments WHERE event_id=? AND department_id=?", (event_id, category)).fetchone() is None:
+                raise StoreError("unknown_category", "Clarify the issue category before dispatch.")
+            places = [row[0] for row in conn.execute(
+                "SELECT name FROM locations WHERE event_id=? ORDER BY position", (event_id,))]
+            if location not in places:
+                raise StoreError("unknown_location", "Choose " + ", ".join(places[:-1]) +
+                                 (" or " if len(places) > 1 else "") + places[-1] + ".")
             previous = conn.execute("""SELECT * FROM report_keys
                 WHERE event_id=? AND reporter_id=? AND key_hash=?""", (event_id, reporter_id, key_hash)).fetchone()
             if previous:

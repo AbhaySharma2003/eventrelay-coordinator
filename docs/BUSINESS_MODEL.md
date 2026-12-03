@@ -25,20 +25,20 @@ Avoid pricing per complaint: it could discourage reporting or make a difficult e
 
 Use the actual model, platform, and support records. Do not insert invented API or hosting rates.
 
-**Variable cost per event = measured LLM input/output usage × effective unit costs + allocated Agentverse hosting/usage charges + support minutes × internal cost per minute.**
+**Variable cost per event = measured LLM input/output usage × effective unit costs + allocated hosting and database charges (free tiers during the MVP) + support minutes × internal cost per minute.**
 
 **Contribution per event = collected event revenue − variable cost per event.**
 
 Track clarification rounds, unstructured updates, five-agent invocation volume, retries, retained history, and multi-day duration. Deterministic status transitions should not require unnecessary LLM calls. Include onboarding and support time even if founders currently provide it themselves. A subscription's economics depend on both events used and cost per event; unused allowances are not evidence of successful adoption.
 
-Current architecture: five Agentverse Hosted Agents; ASI:One is the sole user interface. Credentials belong in hosted secrets, and persistent workflow state belongs in hosted storage. Hosted implementation, test, deployment, and discoverability status must be verified separately before a customer-facing pilot is promised.
+Current architecture (MVP): one Python service with LangGraph orchestration around a deterministic issue store, free-tier LLMs (Gemini, then Groq) for language understanding, and an input file for event setup. Planned: Supabase (Postgres), a Telegram bot and a web chat, hosted on a free tier. See [PRODUCT_FLOW.md](PRODUCT_FLOW.md). Deployment and real-crew behaviour must be verified before a customer-facing pilot is promised.
 
 ## Main commercial risks
 
 | Risk | Practical implication | Test or response |
 |---|---|---|
 | Low event frequency or seasonal demand | A monthly subscription may be hard to justify | Test event-based purchase first; measure actual repeat use |
-| Crew sees ASI:One as an extra app/account | Staff may continue taking work by phone and the system loses updates | Observe sign-in, offer acceptance, and completion with real crew during the pilot |
+| Crew sees a new bot or app as an extra account | Staff may continue taking work by phone and the system loses updates | Observe sign-in, offer acceptance, and completion with real crew during the pilot |
 | Language or noisy-event communication | Reports may be unclear or misunderstood | Test the team's real language; confirm ambiguous category and location; retain text as a complete flow |
 | Roster setup is inaccurate | Fast routing can still reach the wrong vendor | Have the organizer approve responsibility, staff eligibility, backups, and escalation authority before the event |
 | Multi-day or high-issue events cost more | A flat fee can hide poor contribution | Measure invocation and support usage by day and event; define commercial limits only after observation |
@@ -49,6 +49,6 @@ Current architecture: five Agentverse Hosted Agents; ASI:One is the sole user in
 1. **Interview three planners and one venue operator.** Ask each to reconstruct a recent real incident: who reported it, who owned it, how the owner accepted, how many follow-ups occurred, and how closure was confirmed. Ask who controls the budget and what they would need to approve a paid pilot.
 2. **Observe one field pilot** with an approved event roster and willing staff. Record the baseline process and the EventRelay workflow. Separate synthetic tests from real incidents. Keep an organizer available for unclear, urgent, or unowned issues.
 3. **Compare the same operational measures:** time to accountable acceptance, minutes without an owner, manual follow-ups, and reopened incidents. Also record setup/support minutes and actual usage cost.
-4. **Make the decision from evidence.** Continue if coordinators need fewer follow-ups while accountability and closure quality hold up, staff actually participate, and the buyer accepts a viable paid offer. Iterate if setup, language, or ASI adoption blocks use. Do not scale on a polished demonstration alone.
+4. **Make the decision from evidence.** Continue if coordinators need fewer follow-ups while accountability and closure quality hold up, staff actually participate, and the buyer accepts a viable paid offer. Iterate if setup, language, or channel adoption blocks use. Do not scale on a polished demonstration alone.
 
 One field pilot is directional evidence, not proof of broad demand or a reliable national savings percentage.

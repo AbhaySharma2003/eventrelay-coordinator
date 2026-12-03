@@ -1,4 +1,9 @@
-"""Conversation actions, clarification, authorization, and native ASI cards."""
+"""Conversation actions, clarification, authorization and UI-neutral cards.
+
+Departments, locations and wording come from the configured event (see
+EventStore.configure_event). A response "card" is a neutral view model
+(form or detail plus actions) that any interface can render.
+"""
 
 from __future__ import annotations
 
@@ -11,26 +16,40 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .settings import demo_mode
-from .store import CATEGORIES, LOCATIONS, ORGANIZER, StoreError
+from .presets import WEDDING_DEMO
+from .store import ORGANIZER, StoreError
 
-EVENT = "wedding-demo"
-GROUPS = {"drinking_water": "hospitality", "audio": "audio", "power": "facilities", "cleanup": "housekeeping"}
-LABELS = {"drinking_water": "Drinking water", "audio": "Audio", "power": "Power / facilities", "cleanup": "Cleanup"}
+EVENT = WEDDING_DEMO["event_id"]
 
 
-def _canonical_location(value):
+def _norm(value: str) -> str:
+    return re.sub(r"[\s_-]+", " ", value.strip().casefold())
+
+
+def _location_terms(profile) -> dict:
+    """Normalized spelling -> registered location, from names and aliases."""
+    terms = {_norm(name): name for name in profile["locations"]}
+    terms.update({key.replace(" ", ""): name for key, name in list(terms.items())})
+    for alias, name in profile.get("location_aliases", {}).items():
+        if name in profile["locations"]:
+            terms[_norm(alias)] = name
+    return terms
+
+
+def _canonical_location(value, profile=WEDDING_DEMO):
     """Normalize known venue aliases without accepting an unregistered place."""
     if not isinstance(value, str):
         return None
-    key = re.sub(r"[\s_-]+", " ", value.strip().casefold())
-    aliases = {
-        "stage": "Stage", "main stage": "Stage", "mainstage": "Stage",
-        "dining hall": "Dining Hall", "dininghall": "Dining Hall", "dining": "Dining Hall",
-        "food counter": "Dining Hall", "foodcounter": "Dining Hall",
-        "entrance": "Entrance", "entry": "Entrance", "gate": "Entrance",
-        "washrooms": "Washrooms", "washroom": "Washrooms", "toilets": "Washrooms", "toilet": "Washrooms",
-    }
-    return aliases.get(key, value.strip())
+    return _location_terms(profile).get(_norm(value), value.strip())
+
+
+def _join(items, last="and"):
+    items = list(items)
+    if len(items) <= 1:
+        return "".join(items)
+    if len(items) == 2:
+        return f"{items[0]} {last} {items[1]}"
+    return ", ".join(items[:-1]) + f", {last} " + items[-1]
 
 
 def descriptive_intent(text: str) -> dict | None:
@@ -85,7 +104,7 @@ def descriptive_intent(text: str) -> dict | None:
     return None
 
 
-def _clarification_summary(original, detail, text):
+def _clarification_summary(original, detail, text, profile=WEDDING_DEMO):
     """Preserve the complaint and add distinct clarification within its limit."""
     if not isinstance(original, str):
         return original
@@ -94,10 +113,11 @@ def _clarification_summary(original, detail, text):
         return original
     detail = detail.strip()
     normalize = lambda value: " ".join(value.casefold().split()).strip(" .!?")
+    places = "|".join(sorted((re.escape(term) for term in _location_terms(profile)), key=len, reverse=True))
     location_only = (
         r"(?:(?:it(?:'s| is)|the location(?: is)?|location(?: is)?|we are)\s+)?"
         r"(?:(?:at|in|near|by)\s+)?(?:the\s+)?"
-        r"(?:(?:main[ _-]?)?stage|dining[ _-]?hall|entrance|washrooms?|toilets?|food counter|entry|gate)"
+        r"(?:" + places + r")"
         r"(?:\s+(?:area|please))?"
     )
     if (normalize(detail) in normalize(original)
@@ -111,8 +131,8 @@ def _clarification_summary(original, detail, text):
     return original + separator + detail[:remaining].rstrip()
 
 
-def local_intent(text: str) -> dict:
-    """Transparent offline command parser; never presented as ASI reasoning."""
+def local_intent(text: str, profile=WEDDING_DEMO) -> dict:
+    """Transparent offline keyword parser; never presented as AI reasoning."""
     try:
         value = json.loads(text)
         if isinstance(value, dict):
@@ -138,21 +158,21 @@ def local_intent(text: str) -> dict:
             if len(ids) == 2:
                 result.update(issue_id=ids[0], child_id=ids[1])
         return result
-    category = "unknown"
-    if any(term in low for term in ("drinking water", "water bottles", "water refill", "drinking_water", "refreshment")):
-        category = "drinking_water"
-    elif any(term in low for term in ("spill", "cleanup", "cleaning", "housekeeping")):
-        category = "cleanup"
-    elif any(term in low for term in ("electric", "power", "lighting", "facilities")):
-        category = "power"
-    elif any(term in low for term in ("microphone", "speaker", "audio", "sound", "mic ")) or low == "mic":
-        category = "audio"
-    if "water" in low and category == "audio":
-        category = "unknown"
+    # A department matches when one of its keywords appears as a whole word or
+    # phrase. More than one matching department is ambiguous: ask, never guess.
+    matched = []
+    for department in profile["departments"]:
+        for keyword in department.get("keywords", []):
+            # Whole word or phrase, plural allowed: "speaker" also matches "speakers".
+            if re.search(r"(?<![a-z0-9])" + re.escape(keyword.casefold()) + r"(?:s|es)?(?![a-z0-9])", low):
+                matched.append(department["department_id"])
+                break
+    category = matched[0] if len(matched) == 1 else "unknown"
     location = None
-    for name, aliases in (("Dining Hall", ("dining", "food counter")), ("Stage", ("stage",)),
-                          ("Entrance", ("entrance", "entry", "gate")), ("Washrooms", ("washroom", "toilet"))):
-        if any(alias in low for alias in aliases):
+    terms = sorted(_location_terms(profile).items(), key=lambda item: len(item[0]), reverse=True)
+    spaced = _norm(low)
+    for term, name in terms:
+        if re.search(r"(?<![a-z0-9])" + re.escape(term) + r"s?(?![a-z0-9])", spaced):
             location = name
             break
     return {"action": "report", "summary": value, "category": category,
@@ -160,9 +180,10 @@ def local_intent(text: str) -> dict:
 
 
 class ConversationService:
-    def __init__(self, state_path, store):
+    def __init__(self, state_path, store, event_id=EVENT):
         self.path = str(state_path)
         self.store = store
+        self.event_id = event_id
         Path(state_path).parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS conversations(actor TEXT PRIMARY KEY,state TEXT NOT NULL)")
@@ -189,6 +210,18 @@ class ConversationService:
         with self._db() as db:
             db.execute("INSERT INTO conversations VALUES(?,?) ON CONFLICT(actor) DO UPDATE SET state=excluded.state", (actor, json.dumps(state)))
 
+    def profile(self):
+        return self.store.event_profile(self.event_id)
+
+    def _label(self, category):
+        for department in self.profile()["departments"]:
+            if department["department_id"] == category:
+                return department["name"]
+        return category
+
+    def _demo_line(self):
+        return "DEMO: synthetic people; physical work is simulated."
+
     def context(self, actor):
         state = self._state(actor)
         last = None
@@ -199,8 +232,13 @@ class ConversationService:
                     last = {key: issue[key] for key in ("issue_id", "status", "category", "location", "summary", "version")}
             except StoreError:
                 pass
+        profile = self.profile()
         return {"pending_report": state.get("pending"), "last_issue": last,
-                "categories": list(CATEGORIES), "locations": list(LOCATIONS), "demo_mode": demo_mode()}
+                "event": profile["name"], "objective": profile["objective"],
+                "departments": [{"id": d["department_id"], "name": d["name"], "handles": d["handles"]}
+                                for d in profile["departments"]],
+                "categories": [d["department_id"] for d in profile["departments"]],
+                "locations": profile["locations"], "demo_mode": demo_mode()}
 
     def _can_view(self, actor, issue):
         return demo_mode() or actor in (ORGANIZER, issue["reporter_id"], issue["assigned_to"], issue["offered_to"])
@@ -278,7 +316,7 @@ class ConversationService:
         return {"text": "\n".join(lines), "review_request": dict(item), "offers": []}
 
     def _open_overview(self, actor, notice=""):
-        visible = [issue for issue in self.store.list_issues(EVENT)
+        visible = [issue for issue in self.store.list_issues(self.event_id)
                    if issue["status"] != "closed" and self._can_view(actor, issue)]
         issues = [{"issue_id": issue["issue_id"], "category": issue["category"],
                    "location": issue["location"], "status": issue["status"],
@@ -286,12 +324,12 @@ class ConversationService:
                   for issue in visible[:20]]
         lines = [notice] if notice else []
         if demo_mode():
-            lines.append("DEMO: synthetic wedding, people, and physical work.")
+            lines.append(self._demo_line())
         if not issues:
             lines.append("No open issues are visible to this conversation.")
         else:
             lines.append(f"Open issues visible to this conversation: showing {len(issues)} of {len(visible)}.")
-            lines.extend(f"{issue['issue_id']} · {LABELS[issue['category']]} · {issue['location']} · "
+            lines.extend(f"{issue['issue_id']} · {self._label(issue['category'])} · {issue['location']} · "
                          f"{issue['status'].replace('_', ' ')} · Owner: {issue['owner']}"
                          for issue in issues)
         return {"text": "\n".join(lines), "issues": issues, "offers": []}
@@ -314,7 +352,7 @@ class ConversationService:
                      "issue_id": issue["issue_id"], "staff_id": staff,
                      "category": issue["category"], "summary": issue["summary"],
                      "location": issue["location"], "version": issue["version"],
-                     "vendor_group": GROUPS[issue["category"]]}]
+                     "vendor_group": issue["category"]}]
         return []
 
     def _render(self, issue, notice="", simulated=False):
@@ -322,16 +360,16 @@ class ConversationService:
         owner = issue["assigned_to_name"] or "Nobody has accepted yet"
         lines = [notice] if notice else []
         if demo_mode():
-            lines.append("DEMO: synthetic wedding, people, and physical work.")
+            lines.append(self._demo_line())
         if simulated:
             lines.append("Simulated staff action recorded; no real worker was contacted by this action.")
-        lines.extend([f"{issue['issue_id']} · {LABELS[issue['category']]} · {issue['location']}",
+        lines.extend([f"{issue['issue_id']} · {self._label(issue['category'])} · {issue['location']}",
                       issue["summary"], f"Status: {status.replace('_', ' ')}", f"Accountable owner: {owner}"])
         if issue["offered_to_name"]:
             lines.append(f"Offer sent to {issue['offered_to_name']}; acceptance is still pending.")
         if issue["escalated"]:
             if issue["escalation_reason"] == "no_available_staff":
-                lines.append(f"No eligible configured {LABELS[issue['category']].lower()} crew is currently available. "
+                lines.append(f"No eligible configured {self._label(issue['category'])} crew is currently available. "
                              "This issue is escalated for organizer attention; nobody has accepted the job yet. "
                              "An organizer needs to review crew availability and arrange coverage. "
                              "No crew dispatch or completed work is confirmed.")
@@ -368,21 +406,24 @@ class ConversationService:
                 "card": {"kind": "detail", "payload": {"title": "EventRelay · " + issue["issue_id"],
                     "summary_rows": [{"label": "Issue", "value": issue["summary"]}, {"label": "Location", "value": issue["location"]},
                                      {"label": "Status", "value": status.replace("_", " ")}, {"label": "Accepted by", "value": owner},
-                                     {"label": "Event", "value": "Synthetic wedding demonstration"}], "ctas": ctas}}}
+                                     {"label": "Event", "value": self.profile()["name"]}], "ctas": ctas}}}
 
     def _clarify(self, actor, state, pending):
         state["pending"] = pending
         self._save(actor, state)
         fields = []
         questions = []
-        if pending.get("category") not in CATEGORIES:
-            questions.append("What kind of issue is it: drinking-water refill, audio, cleanup, or power/facilities?")
+        profile = self.profile()
+        departments = profile["departments"]
+        if pending.get("category") not in {d["department_id"] for d in departments}:
+            questions.append("What kind of issue is it: " + _join(
+                (f"{d['handles']} ({d['name']})" if d["handles"] else d["name"]) for d in departments) + "?")
             fields.append({"name": "category", "kind": "select", "label": "Issue type", "required": True,
-                           "options": [{"value": key, "label": value} for key, value in LABELS.items()]})
-        if pending.get("location") not in LOCATIONS:
-            questions.append("Where is it: Stage, Dining Hall, Entrance, or Washrooms?")
+                           "options": [{"value": d["department_id"], "label": d["name"]} for d in departments]})
+        if pending.get("location") not in profile["locations"]:
+            questions.append("Where is it: " + _join(profile["locations"], "or") + "?")
             fields.append({"name": "location", "kind": "select", "label": "Location", "required": True,
-                           "options": [{"value": name, "label": name} for name in LOCATIONS]})
+                           "options": [{"value": name, "label": name} for name in profile["locations"]]})
         return {"text": " ".join(questions) + " No crew has been dispatched yet.", "offers": [],
                 "card": {"kind": "form", "payload": {"title": "Clarify the event issue", "fields": fields,
                     "submit_cta": {"label": "Report issue", "selection": {"action": "report", "clarification_id": pending["request_id"]}}}}}
@@ -400,8 +441,8 @@ class ConversationService:
                    "location": None, "priority": "normal",
                    "request_id": request_id or "guided_" + secrets.token_hex(12)}
         response = self._clarify(actor, self._state(actor), pending)
-        response["text"] = ("AI service unavailable. Choose the category and location to continue in manual guided mode. "
-                            "No ASI reasoning was used for this report. " + response["text"])
+        response["text"] = ("AI language service unavailable. Choose the category and location to continue in manual guided mode. "
+                            "No AI interpretation was used for this report. " + response["text"])
         response["manual_guided"] = True
         return response
 
@@ -410,12 +451,13 @@ class ConversationService:
             return {"text": "The caller identity is missing.", "offers": []}
         if not isinstance(text, str) or len(text) > 8000:
             return {"text": "Please keep the message under 8,000 characters.", "offers": []}
-        intent = local_intent(text) if intent is None else intent
+        profile = self.profile()
+        intent = local_intent(text, profile) if intent is None else intent
         if not isinstance(intent, dict):
             return {"text": "Please describe the issue or choose an available action.", "offers": []}
         intent = dict(intent)
         if "location" in intent:
-            intent["location"] = _canonical_location(intent["location"])
+            intent["location"] = _canonical_location(intent["location"], profile)
         if intent.get("version") is None and intent.get("expected_version") is not None:
             intent["version"] = intent["expected_version"]
         if not intent.get("note") and intent.get("evidence"):
@@ -449,16 +491,18 @@ class ConversationService:
                     return {"text": "First send status followed by the exact ER-XXXXXXXX reference from your issue card. Wait until the crew has reported completion and the state is awaiting confirmation. Then the original reporter, in the same conversation, can select Yes, resolved or send confirm followed by the issue reference. A configured organizer can also confirm. If the fix did not work, select Still a problem or send reopen followed by the reference. This question has not closed an issue.", "offers": []}
                 if intent.get("help_topic") in {"escalation", "escalation_instructions"}:
                     return self._open_overview(actor, "To request organizer review for a known issue, send escalate followed by its exact ER-XXXXXXXX reference. Without an issue reference, an explicit escalation request records an unlinked review request. This instructional question has not created a request or changed an incident.")
-                return {"text": "EventRelay coordinates event-day issues for drinking water, audio, cleanup, and power/facilities. Supported locations: Stage, Dining Hall, Entrance, and Washrooms. Describe the problem and location to report it. Track it with status; crew use accept/decline, start, and done. Only the original reporter or organizer can confirm resolution or reject the reported fix with reopen. Demo staff actions are labelled as simulated.", "offers": []}
+                return {"text": "EventRelay coordinates event-day issues for " + _join(
+                    (f"{d['handles']} ({d['name']})" if d["handles"] else d["name"]) for d in profile["departments"]) +
+                    ". Supported locations: " + _join(profile["locations"]) + ". Describe the problem and location to report it. Track it with status; crew use accept/decline, start, and done. Only the original reporter or organizer can confirm resolution or reject the reported fix with reopen. Demo staff actions are labelled as simulated.", "offers": []}
             if action == "roster":
                 if not demo_mode() and actor != ORGANIZER:
                     raise StoreError("wrong_actor", "The full staff roster is available to the organizer only.")
-                roster = self.store.roster(EVENT)
-                return {"text": "\n".join(f"{person['name']} · {LABELS[person['category']]} · {person['role']} · {'busy' if person['busy'] else 'available' if person['available'] else 'unavailable'}" for person in roster), "roster": roster, "offers": []}
+                roster = self.store.roster(self.event_id)
+                return {"text": "\n".join(f"{person['name']} · {self._label(person['category'])} · {person['role']} · {'busy' if person['busy'] else 'available' if person['available'] else 'unavailable'}" for person in roster), "roster": roster, "offers": []}
             if action == "tick":
                 if not demo_mode() and actor != ORGANIZER:
                     raise StoreError("wrong_actor", "Only the organizer can request an event-wide follow-up sweep.")
-                changed = self.store.tick(EVENT)
+                changed = self.store.tick(self.event_id)
                 return {"text": f"Follow-up check completed. {len(changed)} issue(s) changed. No physical work was marked complete.", "issues": changed,
                         "offers": [offer for issue in changed for offer in self._offer(issue)]}
             if action == "report":
@@ -466,22 +510,23 @@ class ConversationService:
                 if intent.get("clarification_id") and intent["clarification_id"] != pending.get("request_id"):
                     raise StoreError("stale_clarification", "That clarification form is no longer current. Describe the issue again.")
                 if "location" in pending:
-                    pending["location"] = _canonical_location(pending["location"])
+                    pending["location"] = _canonical_location(pending["location"], profile)
                 for name in ("summary", "category", "location", "priority"):
                     value = intent.get(name)
                     if value is not None and value != "" and value != "unknown":
                         if name == "summary" and pending.get("summary"):
-                            pending[name] = _clarification_summary(pending[name], value, text)
+                            pending[name] = _clarification_summary(pending[name], value, text, profile)
                         else:
                             pending[name] = value
                 pending.setdefault("summary", text.strip())
                 pending.setdefault("priority", "normal")
                 pending.setdefault("request_id", request_id or "report_" + secrets.token_hex(12))
-                if pending.get("category") not in CATEGORIES or pending.get("location") not in LOCATIONS:
+                if (pending.get("category") not in {d["department_id"] for d in profile["departments"]}
+                        or pending.get("location") not in profile["locations"]):
                     return self._clarify(actor, state, pending)
                 if pending.get("priority") not in {"normal", "urgent"}:
                     raise StoreError("invalid_priority", "Choose normal or urgent priority.")
-                issue = self.store.report(EVENT, actor, pending["summary"], pending["category"], pending["location"], pending["priority"], pending["request_id"])
+                issue = self.store.report(self.event_id, actor, pending["summary"], pending["category"], pending["location"], pending["priority"], pending["request_id"])
                 state.pop("pending", None)
                 state["last_issue"] = issue["issue_id"]
                 self._save(actor, state)
@@ -521,7 +566,7 @@ class ConversationService:
                     raise StoreError("invalid_request", "Include the prerequisite issue reference.")
                 issue = self.store.link_dependency(issue_id, intent["child_id"], actor)
             elif action == "status":
-                self.store.tick(EVENT)
+                self.store.tick(self.event_id)
                 issue = self.store.issue(issue_id)
             else:
                 raise StoreError("unsupported_action", "Choose a supported issue action.")
@@ -555,4 +600,4 @@ class ConversationService:
 
     def pending_offers(self):
         """Coordinator-only transport sweep catches offers created by any timer."""
-        return [offer for issue in self.store.list_issues(EVENT) for offer in self._offer(issue)]
+        return [offer for issue in self.store.list_issues(self.event_id) for offer in self._offer(issue)]

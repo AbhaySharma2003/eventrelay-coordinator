@@ -1,6 +1,5 @@
-# Verified runtime: Python 3.12.14.
-uagents==0.25.5
-uagents-core==0.4.12
-pydantic==2.14.1
-python-dotenv==1.2.4
-openai>=1.0,<3
+# Verified locally with Python 3.13. Python 3.11+ is required (tomllib).
+langgraph==1.2.24
+# Client library only: talks to Gemini and Groq through their free-tier,
+# OpenAI-compatible endpoints. No paid OpenAI model is used.
+openai==3.61.0

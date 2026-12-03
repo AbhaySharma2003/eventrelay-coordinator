@@ -1,0 +1,25 @@
+# EventRelay input. Fill this in, then run:  python run.py
+# To add more departments, crew or issues, copy a block and change it.
+# Full example with every option: examples/full_wedding_example.toml
+
+[event]
+name = "Sharma-Verma Wedding"
+objective = "Fix guest problems fast, with a confirmed owner for each one"
+organizer = "Priya Sharma"
+number_of_departments = 1
+locations = ["Stage", "Dining Hall", "Entrance"]
+
+[[department]]
+name = "Audio"
+handles = "microphones and speakers"
+keywords = ["mic", "microphone", "speaker", "sound"]
+
+[[crew]]
+name = "Ravi"
+department = "Audio"
+response = "accept"            # test only: accept / decline / no_response
+
+[[issue]]
+reported_by = "Wedding planner"
+message = "The mic on the stage is not working"
+reporter_outcome = "confirm"   # test only: confirm / reopen_once / no_reply

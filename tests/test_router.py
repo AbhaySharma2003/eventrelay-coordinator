@@ -429,7 +429,7 @@ class RouterTests(unittest.TestCase):
         self.assertIsNone(issue["assigned_to"])
         self.assertEqual([], response["offers"])
         self.assertIn(issue["issue_id"], response["text"])
-        self.assertIn("No eligible configured cleanup crew is currently available", response["text"])
+        self.assertIn("No eligible configured Housekeeping crew is currently available", response["text"])
         self.assertIn("escalated for organizer attention", response["text"])
         self.assertIn("nobody has accepted", response["text"])
         self.assertIn("DEMO: synthetic", response["text"])
@@ -558,6 +558,55 @@ class RouterTests(unittest.TestCase):
         self.assertEqual("Dining Hall", issue["location"])
         self.assertEqual(1, len(self.store.list_issues("wedding-demo")))
 
+
+
+class CustomEventRouterTests(unittest.TestCase):
+    """A configured event drives routing, wording and validation."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP"))
+        root = Path(self.temp.name)
+        self.store = EventStore(root / "events.db")
+        self.store.configure_event(
+            "conf-1", "Tech conference", objective="Keep sessions running",
+            departments=[{"name": "AV Team", "handles": "projectors and microphones", "keywords": ["projector", "mic"]},
+                         {"name": "Catering", "handles": "coffee and snacks", "keywords": ["coffee", "snacks"]}],
+            locations=["Hall A", "Lobby"],
+            crew=[{"name": "Asha", "department_id": "av_team"}, {"name": "Dev", "department_id": "catering"}])
+        self.service = ConversationService(root / "conversations.db", self.store, event_id="conf-1")
+        self.environment = patch.dict(os.environ, {"EVENTRELAY_DEMO_MODE": "0"})
+        self.environment.start()
+
+    def tearDown(self):
+        self.environment.stop()
+        self.temp.cleanup()
+
+    def test_keywords_and_locations_come_from_the_event(self):
+        response = self.service.handle("reporter_x", "The projector is dead in hall a", request_id="p1")
+        self.assertEqual("av_team", response["issue"]["category"])
+        self.assertEqual("Hall A", response["issue"]["location"])
+        self.assertEqual("staff_asha", response["issue"]["offered_to"])
+        self.assertIn("AV Team", response["text"])
+
+    def test_clarification_and_help_list_only_this_events_options(self):
+        response = self.service.handle("reporter_x", "Something is wrong", request_id="p2")
+        options = {field["name"]: [o["value"] for o in field["options"]] for field in response["card"]["payload"]["fields"]}
+        self.assertEqual(["av_team", "catering"], options["category"])
+        self.assertEqual(["Hall A", "Lobby"], options["location"])
+        help_text = self.service.handle("reporter_x", "help")["text"]
+        self.assertIn("coffee and snacks (Catering)", help_text)
+        self.assertIn("Hall A and Lobby", help_text)
+
+    def test_two_matching_departments_ask_instead_of_guessing(self):
+        response = self.service.handle("reporter_x", "Coffee spilled on the projector in the Lobby", request_id="p3")
+        self.assertNotIn("issue", response)
+        self.assertEqual(["category"], [field["name"] for field in response["card"]["payload"]["fields"]])
+
+    def test_wedding_categories_are_rejected_for_another_event(self):
+        response = self.service.handle("reporter_x", "x", intent={"action": "report", "summary": "Water out",
+                                                                  "category": "drinking_water", "location": "Lobby"})
+        self.assertNotIn("issue", response)
+        self.assertEqual([], self.store.list_issues("conf-1"))
 
 if __name__ == "__main__":
     unittest.main()
