@@ -3,9 +3,9 @@ title: Supabase database design (star schema; founder, client, crew views)
 type: plan
 date: 2026-12-03
 updated: 2026-12-04
-status: v5 star schema - LIVE on Supabase project eventrelay (ydvoxafrafvwxiwhphnj); awaiting Abhay's approval before step 2
-migration: supabase/migrations/20261204125930_star_schema.sql
-checks: tests/sql/test_schema.sql (35 of 35 pass)
+status: v5 star schema approved; steps 1-2 LIVE on Supabase project eventrelay (ydvoxafrafvwxiwhphnj)
+migrations: supabase/migrations/20261204125930_star_schema.sql, supabase/migrations/20261204132932_views_rls.sql, supabase/migrations/20261204133704_views_rls_tidy.sql, supabase/migrations/20261204134356_views_rls_review_fixes.sql, supabase/migrations/20261204134648_private_functions_closed_by_default.sql
+checks: tests/sql/test_schema.sql (36 of 36 pass), tests/sql/test_rls.sql (80 of 80 pass)
 ---
 
 # Plan: Supabase database design
@@ -64,7 +64,7 @@ Every fact row carries `client_id` plus the key of each dimension it is analysed
 | Table | Grain (one row = …) | Dimension keys | Measures (computed by Postgres) |
 |---|---|---|---|
 | `fact_ticket` | one ticket. An "accumulating snapshot": the milestone timestamps fill in as it moves. | client, site, location, department, raised_by_member, poc_member, crew_head_member, created_date_key, closed_date_key | `minutes_to_start`, `minutes_to_full_crew`, `fix_hours`, `poc_verify_minutes`, `resolve_hours`, `sla_met` |
-| `fact_crew_offer` | one role offered to one person on one ticket | ticket, client, department, member, offered_date_key | `response_minutes` |
+| `fact_crew_offer` | one role offered to one person on one ticket | ticket, client, department, member, offered_date_key | `response_minutes` (also a free-text `note`, step 2) |
 | `fact_crew_assignment` | one person on one ticket's crew | ticket, client, department, member, offer, joined_date_key | `hours_on_crew` |
 | `fact_ticket_event` | one change to a ticket (append-only audit log = crew logbook) | ticket, client, actor_member, date_key | |
 | `fact_ticket_review` | one POC rating of a ticket | ticket, client, reviewer_member, date_key | `rating` 1-5 |
@@ -82,7 +82,7 @@ Every fact row carries `client_id` plus the key of each dimension it is analysed
 
 ## Rules the database enforces
 - **One active crew head per ticket** (partial unique index). A released head does not count, so a hand-over works.
-- One open crew-head offer per ticket; one open offer per person per ticket; one active crew seat per person per ticket.
+- One open crew-head offer per ticket; one open offer per person per ticket; one active crew seat per person per ticket; one crew seat per accepted offer (step 2).
 - Offers and crew seats only go to **active workers of the ticket's department**; the crew-head role needs `can_lead` (trigger).
 - `fact_ticket.crew_head_member_id` is filled in automatically from `fact_crew_assignment`, and cannot be set by hand.
 - **Client lock:** every link between client data is a two-column foreign key that includes `client_id`, so one client's ticket can never point at another client's site, location, department, member or ticket.
@@ -100,11 +100,50 @@ Every fact row carries `client_id` plus the key of each dimension it is analysed
 | Composite indexes | Equality columns first, range last, e.g. `fact_ticket (client_id, status, created_at)`. |
 | Partial indexes | Open tickets (`status <> 'closed'`), pending offers (`status = 'offered'`), on-shift workers, unread notifications. |
 | Lowercase identifiers | All snake_case, unquoted. |
-| RLS | Enabled on all 17 tables. Read policies come in step 2. Policies will wrap `auth.uid()` as `(select auth.uid())` and use helper functions in `private`. |
+| RLS | Enabled on all 17 tables, with read policies (step 2) on 15 of them. Policies wrap `auth.uid()` as `(select auth.uid())` and call `security definer` helper functions in `private`, also wrapped in `(select ...)` so they run once per query. `report_key` and `conversation_state` are backend-only (no policy, no grant). |
 | Least privilege | `anon` (signed out): no table access. `authenticated`: read-only (rows filtered by RLS). All writes go through the backend's `service_role`. |
-| Private schema | Trigger and helper functions live in `private`, which the API does not expose, with `search_path = ''` and EXECUTE revoked from API roles. |
+| Private schema | Trigger and helper functions live in `private`, which the API does not expose, with `search_path = ''` and EXECUTE revoked from API roles. Signed-in users can use the schema (the RLS helpers need it), so new functions made by `postgres` start with no EXECUTE for PUBLIC (a global default privilege); each helper is granted on purpose. |
 | Partitioning | Not used: it only pays off around 100M+ rows. `fact_ticket_event` is the first candidate if it ever gets there. |
 | Queue claiming (step 4) | Crew-formation code will claim offers with `select … for update skip locked` and keep transactions short. |
+
+## Views (step 2, live)
+Every view is `security_invoker = true`, so it runs with the reader's rights and the RLS rules below decide which rows feed it. The workbook's columns come first, with the workbook's names, order and labels ("High", "Closed", "Awaiting POC check", "Yes"). Extra filter columns are appended at the end.
+
+| View | One row per | Workbook sheet | Extra columns |
+|---|---|---|---|
+| `v_founder_overview` | client | Founder POV (27 columns) | none. Returns rows only to founders and the backend. |
+| `v_client_dashboard` | ticket | Client POV (30 columns) | none. Returns rows only to founders, the client's admins and POCs, and the backend. |
+| `v_client_department_summary` | department | Client POV, department summary | `client_id`. Same readers as the dashboard. |
+| `v_crew_logbook` | crew offer | Crew POV (24 columns) | `client_id`, `department` |
+| `v_crew_worker_summary` | worker with at least one offer | Crew POV, worker summary | `client_id`, `department` |
+
+How the trickier columns are worked out:
+- **Crew head** (`crew_head_id`, `ticket_crew_head`): the active head, or the last head once closure has released the crew.
+- **crew_form_min**: `minutes_to_full_crew`, i.e. raised until the target crew size was reached. The time to start work (`minutes_to_start`) stays on `fact_ticket`.
+- **sla_met**: `Yes` / `No` once closed; while open, `No (overdue)` after `sla_due_at`, else `Pending`.
+- **work_hrs** (logbook) and **total_work_hrs** (worker summary): per person, from joining the crew until the crew resolved the ticket (or until that person was released, if earlier). The sample workbook used one figure per ticket (crew formed until resolved); per person is fairer to people who joined late. Step 4 must clear `crew_resolved_at` when a POC reopens a ticket, or reopened work would show a stale figure.
+- **Rates** are rounded to 4 decimals, averages to 2, ratings to 1 (per ticket) or 2 (averages).
+- **acceptance / offer_accept_rate**: accepted divided by (accepted + rejected + expired). Pending and withdrawn offers do not count.
+- **log_id** is the offer's id. The step-3 seed sets the ids to 2001 onwards so they line up with the workbook's L-2001.
+
+## Who sees what (RLS read rules, step 2, live)
+| Reader | Sees |
+|---|---|
+| Founder (`founder` table) | Everything, all clients. The only reader of `v_founder_overview`. |
+| Client admin, POC | Every row of their own client, and the two management views (`v_client_dashboard`, `v_client_department_summary`). |
+| Worker | Tickets they were offered, crewed or raised; **their own** offers (reject reasons are private); the crew, events and ratings of those tickets; their notifications. Their own lines in `v_crew_logbook` and `v_crew_worker_summary`. Not the management views: under their rights those would show partial counts. |
+| Reporter | Tickets they raised, plus the crew, events and ratings of those tickets. |
+| Any active member | Their client's sites, locations, departments, SLA targets and staff list. |
+| Signed in, but not a founder or active member | Only the calendar (`dim_date`). |
+| Signed out (`anon`) | Nothing. |
+| Backend (`service_role`) | Everything; it is the only writer. |
+
+A member set inactive loses access at once. Signed-in users can never write, whether to a table or through a view.
+
+Rules for step 4 (from the step-2 review):
+- Never record offer responses as actor-attributed rows in `fact_ticket_event` (for example "W3 declined"): workers on the ticket can read its events, and a reject is private to the person. Offer responses live only in `fact_crew_offer`.
+- `v_crew_logbook` is built from offers, so a crew seat added without an offer (`offer_id` null) does not appear there. Always create the seat from an accepted offer.
+- A seat can only come from one offer (unique index), so a hand-over makes a new offer first.
 
 ## Store raw data, derive metrics IN THE DATABASE
 - **Per-row measures** (minutes to start, fix hours, response minutes, SLA met) are **stored generated columns** on the fact tables. Postgres computes them from the timestamps, so they can never be stale or wrong.
@@ -133,11 +172,12 @@ Metrics:
 ## History
 - v1-v4 (2026-12-03/04): normalized design; v4 core schema applied as migration `20261204122644_core_schema` (no data).
 - **v5 (2026-12-04): star schema** applied as migration `20261204125930_star_schema`, which replaced the v4 tables (they held no rows).
+- **Step 2 (2026-12-04):** views and RLS read rules applied as migration `20261204132932_views_rls`. It also adds `fact_crew_offer.note` and a one-seat-per-offer unique index. Migration `20261204133704_views_rls_tidy` (after review) adds a `ticket_dependency (client_id)` index and moves the ticket status labels into one function, `private.ticket_status_label`, which both views use. Migration `20261204134356_views_rls_review_fixes` (after the full code review) limits `v_client_dashboard` and `v_client_department_summary` to founders, admins and POCs. Migration `20261204134648_private_functions_closed_by_default` makes new functions closed by default. The review-fix migration tried a schema-level revoke first, which Postgres ignores, so the follow-up revokes globally.
 
 ## Next steps
 1. ~~Answer the open questions.~~ Done.
 2. ~~Write the Supabase migration.~~ Done (v5 star schema, 35 of 35 checks pass).
-3. **Step 2 (after approval):** the founder, client and crew views (plus the department and worker summaries) and the RLS read policies.
+3. ~~Step 2: the founder, client and crew views (plus the department and worker summaries) and the RLS read policies.~~ Done (80 of 80 access checks pass).
 4. Step 3: seed the Acme Chemicals demo client from the sample workbook.
 5. Step 4: crew formation in `store.py`, then switch it to Supabase.
 6. FastAPI service and timers (offer timeouts, SLA checks).

@@ -75,6 +75,7 @@ begin
         ['offer to a worker from another client', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, dm, x1), '23514'],
         ['offer to a reporter', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, dm, r1), '23514'],
         ['same person twice on one active crew', format($$insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, role) values (%s, %s, %s, %s, 'crew_member')$$, t1, c1, dm, w1), '23505'],
+        ['two crew seats from one offer', format($$insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, offer_id, role) select %s, %s, %s, m, o.id, 'crew_member' from public.fact_crew_offer o, unnest(array[%s, %s]) m where o.ticket_id = %s and o.member_id = %s and o.status = 'offered'$$, t2, c1, dm, w1, w2, t2, w1), '23505'],
         ['setting crew_head_member_id by hand', format($$update public.fact_ticket set crew_head_member_id = %s where id = %s$$, h2, t1), '23514'],
         ['new ticket created with a crew head already set', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, crew_head_member_id, title) values ('zz_T9', %s, %s, %s, %s, %s, %s, 'x')$$, c1, s1, l1, dm, r1, h1), '23514'],
         ['ticket using another client''s department', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title) values ('zz_T9', %s, %s, %s, %s, %s, 'x')$$, c1, s1, l1, dx, r1), '23503'],
@@ -163,7 +164,12 @@ begin
        and has_table_privilege('authenticated', 'public.fact_ticket', 'select')
        and not has_table_privilege('authenticated', 'public.fact_ticket', 'insert')
        and not has_table_privilege('authenticated', 'public.fact_ticket', 'update')
-       and not has_schema_privilege('authenticated', 'private', 'usage')
+       -- private is reachable (RLS helpers need it) but the trigger functions are not callable
+       and not has_function_privilege('authenticated', 'private.fill_date_keys()', 'execute')
+       and not has_function_privilege('authenticated', 'private.check_crew_member()', 'execute')
+       and not has_function_privilege('authenticated', 'private.sync_crew_head()', 'execute')
+       and not has_function_privilege('authenticated', 'private.block_changes()', 'execute')
+       and not has_function_privilege('anon', 'private.is_founder()', 'execute')
        and has_table_privilege('service_role', 'public.fact_ticket', 'insert') then
         passed := passed + 1;
     else

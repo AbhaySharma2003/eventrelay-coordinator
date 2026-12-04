@@ -2,7 +2,7 @@
 title: Supabase build plan (migration, views, seed, store.py)
 type: plan
 date: 2026-12-04
-status: in progress - step 1 redone as a star schema (v5) on 2026-12-04, awaiting approval for step 2
+status: in progress - steps 1 (star schema v5) and 2 (views + RLS) done on 2026-12-04; step 3 next
 design: docs/plans/2026-12-03-supabase-database-design-plan.md
 sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
 ---
@@ -43,13 +43,14 @@ File: `supabase/migrations/20261204122644_core_schema.sql` (the Supabase CLI lay
 - **Check:** apply the migration to an empty Postgres, then run `tests/sql/test_schema.sql`. That file tries every rule above and expects each bad insert to fail.
 
 ## Step 2: the views and access rules
-File: `supabase/migrations/20261204000200_views_rls.sql`
-- Helper functions (`security definer`, `stable`): `is_founder()`, `my_member_ids()`, `my_client_ids()`, and `my_client_role(client_id)`.
+Files: `supabase/migrations/20261204132932_views_rls.sql`, then `..._views_rls_tidy`, `..._views_rls_review_fixes` and `..._private_functions_closed_by_default` after review (**done 2026-12-04**; 80 of 80 checks in `tests/sql/test_rls.sql` pass)
+- Helper functions in the `private` schema (`security definer`, `stable`, as built): `is_founder()`, `my_member_id()`, `my_client_id()`, `my_admin_client_id()` (set only for `client_admin` and `poc`) and `my_ticket_ids()` (tickets I raised, am POC on, was offered or crewed).
 - Read policies:
   - Founders read everything.
   - A `client_admin` or `poc` reads all rows for their client.
-  - A `worker` reads tickets they were offered, crewed or raised, plus their own offers and crew rows.
+  - A `worker` reads tickets they were offered, crewed or raised, their own offers, and the crew, events and reviews of those tickets.
   - A `reporter` reads tickets they raised.
+  - The client dashboard and department summary return rows only to founders, admins and POCs. Workers use the crew logbook and worker summary.
 - Write policies: none for logged-in users yet. All writes go through the backend with the service key. The web UI gets write rules when the UI is built.
 - Views are created `with (security_invoker = true)`, so each view respects the RLS of whoever is reading it:
   - `v_founder_overview`: one row per client, with the 27 columns of the "Founder POV" sheet.
