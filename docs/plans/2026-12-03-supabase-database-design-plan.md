@@ -2,76 +2,81 @@
 title: Supabase database design (founder, client, crew views)
 type: plan
 date: 2026-12-03
-status: draft - 3 open questions before migration
+status: decided v4 - ready to build (see 2026-12-04-supabase-build-plan.md)
 ---
 
 # Plan: Supabase database design
 
 ## Decisions already made (user-directed, 2026-12-03)
 - **Telegram is dropped.** We build our own web UI, and the UI/UX is the LAST step. Until then, test locally with `run.py` and `python -m eventrelay.cli`. Remind the user about UI/UX once everything else runs.
-- **Database: Supabase (Postgres).** It replaces the local SQLite in `data/` (`eventrelay.db`, `conversations.db`).
-- **The founder view is the master view.** It monitors all clients and finds insights across businesses. Clients and crew each get their own analytics or logbook on top of the same data.
-- **Positioning:** B2B coordination for high-operations industries (chemical plants as the lead use case), not weddings.
+- **Database: Supabase (Postgres).** It replaces the local SQLite in `data/`.
+- **The founder view is the master view.** The `clients` table is the founder's list of onboarded businesses. Live numbers per client come from `v_founder_overview`.
+- **Positioning:** B2B coordination for high-operations industries (chemical plants first), not weddings.
+- **Crews are put together PER TICKET, not fixed teams (v2).** When a ticket is raised, the system automatically picks available people from the department: **one crew head + N crew members** (default 3, set per department). Each person is notified with their role for that ticket and can **accept or reject**. A rejection or no reply means the next available person is offered the same role. The crew head is responsible for resolving the ticket and managing the crew members. The crew head marks it resolved, then the POC verifies and closes it.
 
 ## Core principle
-Founder, client and crew "POVs" are **views, not separate tables**. Each fact is stored once in normalized tables. Three SQL views sit on top, and Supabase Row Level Security (RLS) controls which rows each user can see:
-- `v_founder_overview`: all clients, everything
-- `v_client_dashboard`: only rows where `client_id` is the viewer's client
-- `v_crew_logbook`: only tickets and assignments the viewer is part of
+Founder, client and crew "POVs" are **views, not separate tables**. Each fact is stored once. Three SQL views plus Supabase Row Level Security (RLS) decide who sees which rows:
+- `v_founder_overview`: all clients
+- `v_client_dashboard`: only the viewer's `client_id`
+- `v_crew_logbook`: only tickets the viewer was offered or worked on
 
 ## Tables
 
 | Table | Columns |
 |---|---|
 | `clients` | id PK, name, sector, size_band, plan, onboarded_at, status |
-| `sites` | id PK, client_id FK, name, site_type, environment, city, starts_at, ends_at. A plant, venue or one-off event. Replaces `events`. |
-| `site_locations` | site_id FK, name, aliases (jsonb), position. Replaces `locations`. |
-| `departments` | id PK, client_id FK, name, handles, keywords (jsonb), sla_minutes, offer_timeout_seconds, resolution_timeout_seconds |
-| `members` | id PK, client_id FK, department_id FK (home), auth_user_id (Supabase Auth), full_name, role (client_admin / poc / crew_head / crew), rank, status (on_shift / off / busy), skills. Replaces `staff`. |
-| `crews` | id PK, department_id FK, head_member_id FK, name |
-| `crew_members` | crew_id FK, member_id FK, joined_at |
-| `tickets` | id PK, client_id, site_id, department_id, crew_id, raised_by, poc_id, title, category, location, priority, status, version, assigned_to, offered_to, offer_expires_at, created_at, assigned_at, started_at, crew_resolved_at, closed_at, sla_due_at, escalated_at, escalation_reason, completion_note, reopen_count, root_cause. Replaces `issues`. |
-| `ticket_offers` | ticket_id FK, member_id FK, status (offered / accepted / declined / expired), offered_at, responded_at. Replaces `attempts`. Gives the offer-acceptance analytics. |
-| `ticket_assignments` | ticket_id FK, member_id FK, role_on_ticket, assigned_at, released_at |
-| `ticket_events` | id PK, ticket_id, actor_id, event_type, from_status, to_status, version, details (jsonb), created_at. Append-only audit log and crew logbook. Replaces `issue_history`. |
-| `ticket_dependencies` | parent_id FK, child_id FK. Kept from the current store. |
-| `report_keys` | client_id, reporter_id, key_hash, request_hash, ticket_id. Kept for idempotent (duplicate-safe) reporting. |
+| `sites` | id PK, client_id FK, name, site_type, environment, city, starts_at, ends_at |
+| `site_locations` | site_id FK, name, aliases (jsonb), position |
+| `departments` | id PK, client_id FK, name, handles, keywords (jsonb), sla_minutes, **default_crew_size** (crew members per ticket, e.g. 3), offer_timeout_seconds, resolution_timeout_seconds |
+| `members` | id PK, client_id FK, department_id FK, auth_user_id, full_name, role (client_admin / poc / worker), **can_lead** (bool: eligible to be a crew head), skills, rank, **availability** (on_shift / off / busy) |
+| `tickets` | id PK, client_id, site_id, department_id, raised_by, poc_id, **crew_head_id** (member, set when a head accepts), **crew_size_target**, title, category, location, priority, status, version, created_at, started_at (= crew head accepted; work begins), **crew_formed_at** (metric only: full crew reached, may stay empty), crew_resolved_at, closed_at, sla_due_at, escalated_at, escalation_reason, completion_note, reopen_count, root_cause |
+| `ticket_offers` | id PK, ticket_id FK, member_id FK, **offered_role** (crew_head / crew_member), status (offered / accepted / rejected / expired), offered_at, responded_at, reject_reason |
+| `ticket_crew` | ticket_id FK, member_id FK, **role** (crew_head / crew_member), joined_at, released_at. The crew for this ticket. Rule: exactly one active crew_head per ticket (partial unique index). |
+| `notifications` | id PK, member_id FK, ticket_id FK, type (crew_offer / role_confirmed / reminder / escalation), message, sent_at, read_at. For the web UI later. |
+| `ticket_events` | id PK, ticket_id, actor_id, event_type, from_status, to_status, version, details (jsonb), created_at. Append-only log = crew logbook. |
+| `ticket_dependencies` | parent_id FK, child_id FK |
+| `report_keys` | client_id, reporter_id, key_hash, request_hash, ticket_id (duplicate-safe reporting) |
 | `ticket_reviews` | ticket_id FK, reviewer_id FK, rating 1-5, comment |
 
-Closure flow: the crew head marks the ticket resolved (`crew_resolved_at`). The POC verifies the fix and closes it (`closed_at`).
+**Removed in v2:** `crews` and `crew_members` (fixed teams). `ticket_assignments` is renamed to `ticket_crew`, with a role.
 
-### Mapping from the current SQLite store (`eventrelay/store.py`)
-`events` → `sites` (+ `clients` above it) · `departments` → `departments` · `locations` → `site_locations` · `staff` → `members` · `event_settings` → timeout columns on `departments` · `issues` → `tickets` · `attempts` → `ticket_offers` · `issue_history` → `ticket_events` · `dependencies` → `ticket_dependencies` · `report_keys` → `report_keys`.
-`store.py` stays the single source of truth for state transitions. Only its storage backend changes. Keep `version` for optimistic locking.
+## Crew formation flow (what the code does): crew formation must NEVER block work
+1. Ticket raised → `tickets` row, status `assigning`.
+2. Offer the crew head role to the best available member with `can_lead = true`, and offer the crew member role to N available members AT THE SAME TIME (parallel, not one by one). Notify each person.
+3. **Work starts as soon as the crew head accepts.** Status becomes `in_progress` and `started_at` is set. Crew members join as they accept; the head never waits for a full crew.
+4. Rejection or no reply in time → offer that same role to the next available person automatically. Missing members never stop the ticket; the crew head can work short-handed or ask for more.
+5. No crew head accepts within the head timeout → offer it to the next eligible lead; after N tries, auto-assign or escalate to the POC so a person always owns the ticket.
+6. `crew_formed_at` (target size reached) is ONLY a metric for analytics, never a gate.
+7. The crew head marks it resolved (`crew_resolved_at`) → the POC verifies and closes it (`closed_at`) or reopens it. The crew is released and becomes available again.
 
-## Store raw data, derive metrics
-Do NOT store counts or averages as columns. Compute them in views, or in materialized views refreshed every few minutes once the data grows.
-- Issues raised or resolved per client or department: count over `tickets`
-- Resolution time: `closed_at - created_at`
-- Time to assign: `assigned_at - created_at`
-- Time to first action: `started_at - assigned_at`
+## Store raw data, derive metrics IN THE DATABASE
+Never store counts or averages. Calculate them inside Postgres, so dashboards and exports only read finished numbers:
+- **Live, per-client or per-crew numbers** (open tickets, today's SLA, crew logbook summaries) → regular SQL views. Always current, and RLS applies automatically.
+- **Heavy cross-client founder numbers** (p90 times, sector trends, root-cause rankings) → materialized views refreshed every 5-15 min with `pg_cron`.
+- **Deep or one-off analysis** (forecasting, clustering root causes, AI insights) → Python on data pulled from the views, not the raw tables.
+
+Metrics:
+- Time to start (head accepted): `started_at - created_at`, the key speed metric
+- Time to full crew (metric only): `crew_formed_at - created_at`
 - Fix time: `crew_resolved_at - started_at`
-- Verification lag (POC): `closed_at - crew_resolved_at`
-- Offer acceptance rate and decline-to-backup rate: from `ticket_offers`
-- Available crew per department: `members.status` plus open `ticket_assignments`
-- SLA breach rate: `closed_at > sla_due_at`
-- Reopen rate, escalation rate, rating trend, crew utilization
+- POC verification lag: `closed_at - crew_resolved_at`
+- Resolution time: `closed_at - created_at`
+- Acceptance and rejection rates per member and per role: from `ticket_offers`
+- How often each person leads vs. assists; crew-head success rate (tickets closed without reopen)
+- Available workforce now: `members.availability` per department
+- SLA breach, reopen and escalation rates, ratings, crew utilization
 
-## Insights each view should support
-- **Founder:** volume, resolution %, median and 90th-percentile resolve time, SLA breach, reopen and escalation rates, cut by sector, client size and department. Recurring `category` + `root_cause` patterns across clients point to new problems worth solving.
-- **Client:** their tickets, department load, crew utilization, SLA performance, ratings trend.
-- **Crew:** their assignments, the event log, their own resolve times, acceptance rate and ratings.
+## Decided questions (2026-12-04)
+1. **A ticket needing two departments** (e.g. maintenance + safety) is split into **linked child tickets**, one per department, each with its own crew, SLA and closure, linked through `ticket_dependencies`. No mixed-department crews and no `ticket_departments` table.
+2. **`environment`** stays on `sites` and means the site's **operating conditions**: `hazardous` or `standard`. Later it can decide who is allowed to work there.
 
-## Open questions (answer before writing the migration)
-1. Can one ticket need two departments at once (e.g. maintenance + safety)? If yes, add a `ticket_departments` link table. `ticket_dependencies` may already cover this as linked child tickets.
-2. Are crews fixed teams, or assembled per ticket? If per ticket, drop `crews` / `crew_members` and rely on `ticket_offers` + `ticket_assignments`.
-3. What does "environment" mean? Currently it is a column on `sites` (operating conditions, e.g. hazardous vs standard).
+Build plan: `docs/plans/2026-12-04-supabase-build-plan.md`.
 
 ## Next steps
-1. Answer the open questions above.
-2. Write the Supabase migration: tables, FKs, indexes on (client_id, status, created_at).
+1. ~~Answer the open questions.~~ Done 2026-12-04.
+2. Write the Supabase migration: tables, FKs, indexes, the one-crew-head-per-ticket constraint.
 3. Create the three views and the RLS policies.
-4. Seed realistic demo data (a chemical-plant client) so the analytics have something to show.
-5. Add a Postgres backend to `store.py` behind the same interface, and keep the 95 tests passing.
-6. FastAPI service and timers.
+4. Seed demo data (a chemical-plant client).
+5. Update `store.py`: replace the "offer to ranked staff one by one" logic with crew formation (one head + N members), behind the same interface, and keep the tests passing.
+6. FastAPI service and timers (offer timeouts, SLA checks).
 7. Web UI and dashboards come LAST.

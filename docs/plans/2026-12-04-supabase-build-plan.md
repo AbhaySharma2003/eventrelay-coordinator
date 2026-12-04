@@ -1,0 +1,91 @@
+---
+title: Supabase build plan (migration, views, seed, store.py)
+type: plan
+date: 2026-12-04
+status: proposed - awaiting Abhay's approval
+design: docs/plans/2026-12-03-supabase-database-design-plan.md
+sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
+---
+
+# Plan: build the Supabase database
+
+Four steps, in order. Each step ends with the tests running and one commit.
+Nothing is pushed, and nothing touches a live Supabase project until you say so.
+
+## Decisions this plan makes (from the workbook; change any before approving)
+The sample workbook needs a few things the design doc does not spell out yet:
+
+| Gap | Decision in this plan |
+|---|---|
+| Priority: the workbook uses Low / Medium / High / Critical; the code uses normal / urgent | Four levels everywhere: `low`, `medium`, `high`, `critical`. Default `medium`; the old `urgent` maps to `high`. |
+| SLA: the workbook's target hours vary by priority inside one department (Maintenance: 2, 4, 6 h) | New table `department_sla (department_id, priority, target_minutes)`. `tickets.sla_due_at` is set once, when the ticket is created. |
+| Reporters: "A. Verma (shift lead)" | Reporters are `members` with role `reporter` plus a `job_title`. `tickets.raised_by` is a member FK. |
+| Founder access | Table `founders (auth_user_id)` plus an `is_founder()` function. Only founders can read `v_founder_overview`. |
+| Ticket statuses: Forming crew / In progress / Awaiting POC check / Closed | `forming_crew`, `in_progress`, `awaiting_poc`, `closed`, plus `blocked` (a parent waiting on child tickets). Escalation stays a flag (`escalated_at`), not a status. |
+| Department and worker summary tables in the workbook | Two extra views: `v_client_department_summary` and `v_crew_worker_summary`, so every table in the workbook has a view behind it. |
+| IDs | Text primary keys (`C001`, `M011`, `T-1001`, or app-made `ER-XXXXXXXX`), as the current store uses. `auth_user_id` is a uuid. |
+| Chat state (`data/conversations.db`) | Moves to a `conversation_state (actor, client_id, state jsonb)` table, so no SQLite remains. |
+
+## Step 1: migration with tables, keys, indexes and the one-crew-head rule
+File: `supabase/migrations/20261204000100_core_schema.sql` (the Supabase CLI layout).
+- Every table in the design doc, plus `department_sla`, `founders` and `conversation_state`. Foreign keys use `on delete restrict`, and allowed values are enforced with `check` constraints.
+- Rules enforced by the database, not just by the code:
+  - **At most one active crew head per ticket:** a partial unique index on `ticket_crew (ticket_id) where role = 'crew_head' and released_at is null`.
+  - At most one open crew-head offer per ticket, and one open offer per person per ticket (partial unique indexes on `ticket_offers`).
+  - Only a member with `can_lead = true` can join as crew head (enforced by a trigger).
+  - `tickets.crew_head_id` must match the active `ticket_crew` head (deferred trigger).
+  - `ticket_events` is append-only: a trigger blocks update and delete.
+  - Ratings are between 1 and 5. A ticket cannot depend on itself. `environment` is `hazardous` or `standard`.
+- Indexes: `tickets (client_id, status, created_at)`, `tickets (department_id, status)`, `ticket_offers (member_id, offered_at)`, `ticket_offers (ticket_id, status)`, `ticket_crew (member_id)`, `members (department_id, availability)`, `ticket_events (ticket_id, created_at)`.
+- RLS is switched on for every table in this step. No policies yet, so only the backend service role can read anything until step 2.
+- **Check:** apply the migration to an empty Postgres, then run `tests/sql/test_schema.sql`. That file tries every rule above and expects each bad insert to fail.
+
+## Step 2: the views and access rules
+File: `supabase/migrations/20261204000200_views_rls.sql`
+- Helper functions (`security definer`, `stable`): `is_founder()`, `my_member_ids()`, `my_client_ids()`, and `my_client_role(client_id)`.
+- Read policies:
+  - Founders read everything.
+  - A `client_admin` or `poc` reads all rows for their client.
+  - A `worker` reads tickets they were offered, crewed or raised, plus their own offers and crew rows.
+  - A `reporter` reads tickets they raised.
+- Write policies: none for logged-in users yet. All writes go through the backend with the service key. The web UI gets write rules when the UI is built.
+- Views are created `with (security_invoker = true)`, so each view respects the RLS of whoever is reading it:
+  - `v_founder_overview`: one row per client, with the 27 columns of the "Founder POV" sheet.
+  - `v_client_dashboard`: one row per ticket, with the 30 columns of the "Client POV" sheet.
+  - `v_client_department_summary`: the department summary table.
+  - `v_crew_logbook`: one row per offer, with the 24 columns of the "Crew POV" sheet.
+  - `v_crew_worker_summary`: the worker summary table.
+- Columns use the workbook's names and order exactly, so the CSV exports can be compared column for column. The founder p90 times use `percentile_cont`. The design wants a materialized view refreshed by `pg_cron` for this; that waits until real data makes the plain view slow. The plan file will say so.
+- **Check:** `tests/sql/test_rls.sql` signs in as a founder, a client admin, a worker and a member of another client (by setting `request.jwt.claims`), and checks the row counts each one gets back.
+
+## Step 3: seed a chemical-plant demo client
+File: `supabase/seed.sql`
+- Acme Chemicals Ltd (C001), with the Dahej and Taloja plants, five departments, and members M011 to M051 plus the reporters and POCs named in the workbook. It also gets the SLA table and the 12 tickets T-1001 to T-1012, with every offer, crew row and event behind them.
+- The timestamps are the workbook's, so `v_client_dashboard` and `v_crew_logbook` should reproduce the Client POV and Crew POV sheets value for value.
+- The other four clients (C002 to C005) are seeded only as `clients` rows with sites, departments and members, so the founder view has five rows. Their ticket numbers in the workbook are illustrative and will not match.
+- **Check:** `scripts/export_views.py` exports each view to `output/views/*.csv`. `scripts/compare_workbook.py` then compares the CSVs with the workbook: every column name and order, and every value for C001's tickets and logbook. It prints the differences.
+
+## Step 4: crew formation and Supabase in `store.py`
+Split into two commits, so the tests pass after each one:
+
+**4a. Behaviour first, still on SQLite.** Replace "offer to ranked staff one by one" with per-ticket crew formation, keeping the same public methods where they still make sense:
+- A new ticket starts as `forming_crew`. At the same moment, the head role goes to the best available `can_lead` member and the member role goes to N available members (`departments.default_crew_size`).
+- Work starts when the head accepts: status becomes `in_progress` and `started_at` is set. Members join as they accept, and the ticket never waits for them.
+- A rejection or timeout offers the same role to the next available person. After `max_head_attempts` (default 3) with no head, the ticket is escalated to the POC.
+- `crew_formed_at` is set when the target size is reached. It is a metric only.
+- The crew head marks the ticket resolved (`awaiting_poc`). The POC closes it or reopens it. A reopen increments `reopen_count` and goes back to `in_progress` with the same head. On closure the crew is released.
+- A two-department problem becomes a parent ticket in `blocked` plus one child ticket per department.
+- Router, graph, CLI, `run.py`, the input TOML (`can_lead`, `crew_size`, `poc`) and `docs/PRODUCT_FLOW.md` are updated to match. Tests about the old one-by-one offer flow and reporter confirmation are rewritten for the new rules. The count may change from 95, and I will list which tests changed and why.
+
+**4b. Storage swap to Postgres.** `store.py` talks to Postgres through `psycopg` (free), and the connection string comes from `EVENTRELAY_DATABASE_URL` in `.env`. Transactions use `select ... for update` plus the existing `version` column for optimistic locking. SQLite is removed.
+- Tests need a Postgres: on your machine, the URL in `.env`; in GitHub Actions, a free `postgres:17` service container. Each test run uses a throwaway schema.
+- **Check:** the full test suite and `python run.py` pass against Postgres.
+
+## What I need from you
+1. **Approve or change the decisions table above.**
+2. **A Postgres to test against.** Recommended: install PostgreSQL 17 locally (free; run `winget install PostgreSQL.PostgreSQL.17` yourself, since it needs admin rights). Until then, I can check the SQL in steps 1 to 3 with PGlite, a Postgres that runs inside Node with no install, downloaded from npm (`@electric-sql/pglite`, about 3 MB) into my scratch folder. I will ask before downloading.
+3. **Your Supabase project** (step 2 of your list: free tier, Mumbai region). Put `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and `EVENTRELAY_DATABASE_URL` in `.env` yourself, never in chat. I apply the migrations to it only when you say so, after the local checks pass.
+4. **`pip install psycopg[binary]`** into `.venv` in step 4b, added to `requirements.txt`.
+
+## Out of scope here
+FastAPI service, timers (`pg_cron` / APScheduler), notifications delivery and the web UI. UI/UX stays the last step.

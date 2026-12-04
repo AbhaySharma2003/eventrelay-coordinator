@@ -9,6 +9,8 @@ B2B AI coordination for high-operations businesses (chemical plants are the lead
 - LLM: Gemini free tier, then Groq, then the manual guided form (`eventrelay/llm.py`).
 - **Telegram is dropped.** We build our own web UI, and **UI/UX is the last step**. Until then, test locally with `python run.py` and `python -m eventrelay.cli`. Remind Abhay about UI/UX once the backend pieces work.
 - Database: Supabase (Postgres) replaces local SQLite. The design is in `docs/plans/2026-12-03-supabase-database-design-plan.md`. Founder, client and crew dashboards are SQL views with RLS, not separate tables.
+- Crews are formed PER TICKET: one crew head + N crew members (department default, e.g. 3), offered in parallel; each accepts or rejects and rejections roll to the next available person. Work starts as soon as the crew head accepts; crew formation must never block a ticket.
+- Metrics are calculated in the database (SQL views; materialized views for heavy founder stats), not in app code. Sample exports of the three views: `docs/plans/2026-12-03-pov-sample-exports.xlsx`.
 - Ticket closure: the crew head marks it resolved, then a POC verifies and closes it.
 
 ## Workflow
