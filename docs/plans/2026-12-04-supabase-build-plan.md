@@ -2,7 +2,7 @@
 title: Supabase build plan (migration, views, seed, store.py)
 type: plan
 date: 2026-12-04
-status: in progress - steps 1 (star schema v5) and 2 (views + RLS) done on 2026-12-04; step 3 next
+status: in progress - steps 1 (star schema v5), 2 (views + RLS) and 3 (seed) done on 2026-12-04; step 4a next
 design: docs/plans/2026-12-03-supabase-database-design-plan.md
 sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
 ---
@@ -62,11 +62,15 @@ Files: `supabase/migrations/20261204132932_views_rls.sql`, then `..._views_rls_t
 - **Check:** `tests/sql/test_rls.sql` signs in as a founder, a client admin, a worker and a member of another client (by setting `request.jwt.claims`), and checks the row counts each one gets back.
 
 ## Step 3: seed a chemical-plant demo client
-File: `supabase/seed.sql`
+File: `supabase/seed.sql` (**done 2026-12-04**, loaded on Supabase; it refuses to run twice)
 - Acme Chemicals Ltd (C001), with the Dahej and Taloja plants, five departments, and members M011 to M051 plus the reporters and POCs named in the workbook. It also gets the SLA table and the 12 tickets T-1001 to T-1012, with every offer, crew row and event behind them.
 - The timestamps are the workbook's, so `v_client_dashboard` and `v_crew_logbook` should reproduce the Client POV and Crew POV sheets value for value.
 - The other four clients (C002 to C005) are seeded only as `clients` rows with sites, departments and members, so the founder view has five rows. Their ticket numbers in the workbook are illustrative and will not match.
-- **Check:** `scripts/export_views.py` exports each view to `output/views/*.csv`. `scripts/compare_workbook.py` then compares the CSVs with the workbook: every column name and order, and every value for C001's tickets and logbook. It prints the differences.
+- **Check (as built, done 2026-12-04):** `scripts/compare_workbook.py` reads the workbook and writes one SQL query (`output/compare_workbook.sql`) that holds the workbook's values and diffs them against the five views inside the database. Run it through the Supabase connector or SQL editor. It checks every column name and position, every value of C001's tickets, the department summary and the Maintenance logbook and worker summary, and the founder sheet's profile and workforce columns. Result: 1058 cells and 103 column names, **0 unexpected differences, 15 known**:
+  - 12 per-person work hours: the views count hours from when each person joined the crew; the workbook used one figure per ticket.
+  - 3 open-ticket SLA labels: the workbook was exported while they were inside their SLA ("Pending"); they are now "No (overdue)".
+- `scripts/export_views.py` (CSV export) is deferred to step 4b, when Python connects to Supabase with `EVENTRELAY_DATABASE_URL`. Running the comparison in SQL needs no driver or connection string now.
+- The founder sheet's ticket numbers for C001 to C005 are illustrative and are not compared. Placeholder crew (`<Dept> crew NN`) fill each department to the workbook's headcount.
 
 ## Step 4: crew formation and Supabase in `store.py`
 Split into two commits, so the tests pass after each one:

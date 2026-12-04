@@ -1,0 +1,4 @@
+# Development and test tools (not needed to run EventRelay).
+-r requirements.txt
+# Reads the sample workbook in scripts/compare_workbook.py and its tests.
+openpyxl==3.1.5

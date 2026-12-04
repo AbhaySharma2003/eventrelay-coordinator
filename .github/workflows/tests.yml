@@ -17,7 +17,7 @@ jobs:
           python-version: '3.13'
           cache: pip
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements-dev.txt
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Run the example input file end to end

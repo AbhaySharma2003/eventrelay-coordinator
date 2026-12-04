@@ -174,11 +174,13 @@ Metrics:
 - **v5 (2026-12-04): star schema** applied as migration `20261204125930_star_schema`, which replaced the v4 tables (they held no rows).
 - **Step 2 (2026-12-04):** views and RLS read rules applied as migration `20261204132932_views_rls`. It also adds `fact_crew_offer.note` and a one-seat-per-offer unique index. Migration `20261204133704_views_rls_tidy` (after review) adds a `ticket_dependency (client_id)` index and moves the ticket status labels into one function, `private.ticket_status_label`, which both views use. Migration `20261204134356_views_rls_review_fixes` (after the full code review) limits `v_client_dashboard` and `v_client_department_summary` to founders, admins and POCs. Migration `20261204134648_private_functions_closed_by_default` makes new functions closed by default. The review-fix migration tried a schema-level revoke first, which Postgres ignores, so the follow-up revokes globally.
 
+- **Step 3 (2026-12-04):** `supabase/seed.sql` loads Acme Chemicals (C001) from the sample workbook: 12 tickets, offers 2001-2045, crew, reviews, events and notifications, plus C002-C005 profiles and workforce. `scripts/compare_workbook.py` diffs the views against the workbook in SQL: 0 unexpected differences across 1058 cells (15 known: per-person work hours and open-ticket SLA labels).
+
 ## Next steps
 1. ~~Answer the open questions.~~ Done.
 2. ~~Write the Supabase migration.~~ Done (v5 star schema, 35 of 35 checks pass).
 3. ~~Step 2: the founder, client and crew views (plus the department and worker summaries) and the RLS read policies.~~ Done (80 of 80 access checks pass).
-4. Step 3: seed the Acme Chemicals demo client from the sample workbook.
+4. ~~Step 3: seed the Acme Chemicals demo client from the sample workbook.~~ Done (views match the workbook).
 5. Step 4: crew formation in `store.py`, then switch it to Supabase.
 6. FastAPI service and timers (offer timeouts, SLA checks).
 7. Web UI and dashboards come LAST.
