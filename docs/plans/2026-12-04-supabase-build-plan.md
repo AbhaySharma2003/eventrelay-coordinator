@@ -2,12 +2,14 @@
 title: Supabase build plan (migration, views, seed, store.py)
 type: plan
 date: 2026-12-04
-status: in progress - step 1 done 2026-12-04 (project eventrelay, ydvoxafrafvwxiwhphnj, ap-south-1)
+status: in progress - step 1 redone as a star schema (v5) on 2026-12-04, awaiting approval for step 2
 design: docs/plans/2026-12-03-supabase-database-design-plan.md
 sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
 ---
 
 # Plan: build the Supabase database
+
+> **Update 2026-12-04:** step 1 was redone as a **star schema** (dimensions `dim_*`, facts `fact_*`) following the Supabase Postgres best-practice rules. Table names in steps 2 to 4 below now map as: clients → `dim_client`, sites → `dim_site`, site_locations → `dim_location`, departments → `dim_department`, members → `dim_member`, tickets → `fact_ticket`, ticket_offers → `fact_crew_offer`, ticket_crew → `fact_crew_assignment`, ticket_events → `fact_ticket_event`, ticket_reviews → `fact_ticket_review`. The current design is in `docs/plans/2026-12-03-supabase-database-design-plan.md` (v5).
 
 Four steps, in order. Each step ends with the tests running and one commit.
 Nothing is pushed, and nothing touches a live Supabase project until you say so.

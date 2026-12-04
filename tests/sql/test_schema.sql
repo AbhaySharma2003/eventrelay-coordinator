@@ -1,116 +1,105 @@
--- Schema rule checks for supabase/migrations/20261204122644_core_schema.sql.
+-- Schema rule checks for the star schema (supabase/migrations/20261204125930_star_schema.sql).
 --
 -- Run it against the database (Supabase SQL editor, the connector's execute_sql,
--- or psql). The whole block ALWAYS ends by raising an exception so that every
--- fixture row is rolled back. Read the message:
+-- or psql). The block ALWAYS ends by raising an exception, so every fixture row
+-- is rolled back. Read the message:
 --   SCHEMA CHECKS PASSED: n of n        -> all good
 --   SCHEMA CHECKS FAILED: ...           -> lists each failing check
 do $checks$
 declare
-    cases text[][] := array[
-        -- label, statement that must fail, expected SQLSTATE
-        ['second active crew head on one ticket',
-         $$insert into public.ticket_crew (ticket_id, member_id, role) values ('zz_T1', 'zz_H2', 'crew_head')$$, '23505'],
-        ['crew head without can_lead',
-         $$insert into public.ticket_crew (ticket_id, member_id, role) values ('zz_T2', 'zz_W1', 'crew_head')$$, '23514'],
-        ['crew-head offer to someone without can_lead',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_W1', 'crew_head')$$, '23514'],
-        ['two open crew-head offers on one ticket',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_H2', 'crew_head')$$, '23505'],
-        ['two open offers to one person on one ticket',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_W1', 'crew_member')$$, '23505'],
-        ['offer to a worker from another department',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_S1', 'crew_member')$$, '23514'],
-        ['offer to a worker from another client',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_X1', 'crew_member')$$, '23514'],
-        ['offer to a reporter',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_R1', 'crew_member')$$, '23514'],
-        ['same person twice on one active crew',
-         $$insert into public.ticket_crew (ticket_id, member_id, role) values ('zz_T1', 'zz_W1', 'crew_member')$$, '23505'],
-        ['setting tickets.crew_head_id by hand',
-         $$update public.tickets set crew_head_id = 'zz_H2' where id = 'zz_T1'$$, '23514'],
-        ['new ticket created with a crew head already set',
-         $$insert into public.tickets (id, client_id, site_id, department_id, raised_by, crew_head_id, title, location)
-           values ('zz_T9', 'zz_C1', 'zz_S1', 'zz_DM', 'zz_R1', 'zz_H1', 'x', 'Tank farm')$$, '23514'],
-        ['ticket using another client''s department',
-         $$insert into public.tickets (id, client_id, site_id, department_id, raised_by, title, location)
-           values ('zz_T9', 'zz_C1', 'zz_S1', 'zz_DX', 'zz_R1', 'x', 'Tank farm')$$, '23503'],
-        ['ticket at an unregistered location',
-         $$insert into public.tickets (id, client_id, site_id, department_id, raised_by, title, location)
-           values ('zz_T9', 'zz_C1', 'zz_S1', 'zz_DM', 'zz_R1', 'x', 'Moon base')$$, '23503'],
-        ['ticket raised by another client''s member',
-         $$insert into public.tickets (id, client_id, site_id, department_id, raised_by, title, location)
-           values ('zz_T9', 'zz_C1', 'zz_S1', 'zz_DM', 'zz_X1', 'x', 'Tank farm')$$, '23503'],
-        ['unknown priority',
-         $$update public.tickets set priority = 'urgent' where id = 'zz_T2'$$, '23514'],
-        ['awaiting POC without crew_resolved_at',
-         $$update public.tickets set status = 'awaiting_poc' where id = 'zz_T1'$$, '23514'],
-        ['closed without closed_at',
-         $$update public.tickets set status = 'closed', crew_resolved_at = now() where id = 'zz_T1'$$, '23514'],
-        ['in progress without started_at',
-         $$update public.tickets set status = 'in_progress' where id = 'zz_T2'$$, '23514'],
-        ['editing the audit log',
-         $$update public.ticket_events set event_type = 'tampered' where ticket_id = 'zz_T1'$$, '42501'],
-        ['deleting from the audit log',
-         $$delete from public.ticket_events where ticket_id = 'zz_T1'$$, '42501'],
-        ['rating of 6',
-         $$insert into public.ticket_reviews (ticket_id, reviewer_id, rating) values ('zz_T1', 'zz_P1', 6)$$, '23514'],
-        ['ticket depending on itself',
-         $$insert into public.ticket_dependencies (parent_id, child_id) values ('zz_T1', 'zz_T1')$$, '23514'],
-        ['linking tickets of two clients',
-         $$insert into public.ticket_dependencies (parent_id, child_id) values ('zz_T1', 'zz_TX')$$, '23514'],
-        ['site environment other than hazardous/standard',
-         $$update public.sites set environment = 'toxic' where id = 'zz_S1'$$, '23514'],
-        ['reporter marked can_lead',
-         $$update public.members set can_lead = true where id = 'zz_R1'$$, '23514'],
-        ['worker with no department',
-         $$update public.members set department_id = null where id = 'zz_W1'$$, '23514'],
-        ['accepted offer without a response time',
-         $$insert into public.ticket_offers (ticket_id, member_id, offered_role, status) values ('zz_T1', 'zz_W2', 'crew_member', 'accepted')$$, '23514']
-    ];
+    c1 bigint; cx bigint;            -- clients
+    s1 bigint; sx bigint;            -- sites
+    l1 bigint; lx bigint;            -- locations
+    dm bigint; ds bigint; dx bigint; -- departments
+    h1 bigint; h2 bigint; w1 bigint; w2 bigint; sf bigint; x1 bigint;
+    r1 bigint; p1 bigint; rx bigint; -- members
+    t1 bigint; t2 bigint; t3 bigint; tx bigint;   -- tickets
+    cases text[][];
     passed int := 0;
+    total int := 0;
     failures text := '';
     got text;
-    head text;
+    v text;
+    n numeric;
 begin
-    -- Fixtures: client zz_C1 (one hazardous plant, Maintenance + Safety), client zz_CX.
-    insert into public.clients (id, name, sector) values ('zz_C1', 'Check Chemicals', 'Chemicals'), ('zz_CX', 'Other Co', 'Metals');
-    insert into public.sites (id, client_id, name, environment) values ('zz_S1', 'zz_C1', 'Plant', 'hazardous'), ('zz_SX', 'zz_CX', 'Mill', 'standard');
-    insert into public.site_locations (site_id, name, aliases) values ('zz_S1', 'Tank farm', '["tanks"]'), ('zz_SX', 'Furnace', '[]');
-    insert into public.departments (id, client_id, name) values ('zz_DM', 'zz_C1', 'Maintenance'), ('zz_DS', 'zz_C1', 'Safety'), ('zz_DX', 'zz_CX', 'Production');
-    insert into public.department_sla (department_id, priority, target_minutes) values ('zz_DM', 'high', 240), ('zz_DM', 'critical', 120);
-    insert into public.members (id, client_id, department_id, full_name, role, can_lead) values
-        ('zz_H1', 'zz_C1', 'zz_DM', 'Head One', 'worker', true),
-        ('zz_H2', 'zz_C1', 'zz_DM', 'Head Two', 'worker', true),
-        ('zz_W1', 'zz_C1', 'zz_DM', 'Worker One', 'worker', false),
-        ('zz_W2', 'zz_C1', 'zz_DM', 'Worker Two', 'worker', false),
-        ('zz_S1', 'zz_C1', 'zz_DS', 'Safety One', 'worker', true),
-        ('zz_X1', 'zz_CX', 'zz_DX', 'Other Worker', 'worker', true);
-    insert into public.members (id, client_id, full_name, role, job_title) values
-        ('zz_R1', 'zz_C1', 'A. Verma', 'reporter', 'shift lead'),
-        ('zz_P1', 'zz_C1', 'Sanjay Rao', 'poc', 'plant POC'),
-        ('zz_RX', 'zz_CX', 'Other Reporter', 'reporter', 'operator');
-    insert into public.tickets (id, client_id, site_id, department_id, raised_by, poc_id, title, location, priority) values
-        ('zz_T1', 'zz_C1', 'zz_S1', 'zz_DM', 'zz_R1', 'zz_P1', 'Pump tripping', 'Tank farm', 'high'),
-        ('zz_T2', 'zz_C1', 'zz_S1', 'zz_DM', 'zz_R1', 'zz_P1', 'Valve leak', 'Tank farm', 'critical');
-    insert into public.tickets (id, client_id, site_id, department_id, raised_by, title, location) values
-        ('zz_TX', 'zz_CX', 'zz_SX', 'zz_DX', 'zz_RX', 'Furnace hot', 'Furnace');
+    -- Fixtures: client C1 (hazardous plant, Maintenance + Safety) and an unrelated client CX.
+    insert into public.dim_client (code, name, sector) values ('zz_C1', 'Check Chemicals', 'Chemicals') returning id into c1;
+    insert into public.dim_client (code, name, sector) values ('zz_CX', 'Other Co', 'Metals') returning id into cx;
+    insert into public.dim_site (client_id, code, name, environment) values (c1, 'S1', 'Plant', 'hazardous') returning id into s1;
+    insert into public.dim_site (client_id, code, name) values (cx, 'SX', 'Mill') returning id into sx;
+    insert into public.dim_location (client_id, site_id, name, aliases) values (c1, s1, 'Tank farm', '["tanks"]') returning id into l1;
+    insert into public.dim_location (client_id, site_id, name) values (cx, sx, 'Furnace') returning id into lx;
+    insert into public.dim_department (client_id, code, name) values (c1, 'MNT', 'Maintenance') returning id into dm;
+    insert into public.dim_department (client_id, code, name) values (c1, 'SAF', 'Safety') returning id into ds;
+    insert into public.dim_department (client_id, code, name) values (cx, 'PRD', 'Production') returning id into dx;
+    insert into public.department_sla values (dm, 'high', 240), (dm, 'critical', 120);
+    insert into public.dim_member (client_id, department_id, code, full_name, role, can_lead) values (c1, dm, 'H1', 'Head One', 'worker', true) returning id into h1;
+    insert into public.dim_member (client_id, department_id, code, full_name, role, can_lead) values (c1, dm, 'H2', 'Head Two', 'worker', true) returning id into h2;
+    insert into public.dim_member (client_id, department_id, code, full_name, role) values (c1, dm, 'W1', 'Worker One', 'worker') returning id into w1;
+    insert into public.dim_member (client_id, department_id, code, full_name, role) values (c1, dm, 'W2', 'Worker Two', 'worker') returning id into w2;
+    insert into public.dim_member (client_id, department_id, code, full_name, role, can_lead) values (c1, ds, 'SF', 'Safety One', 'worker', true) returning id into sf;
+    insert into public.dim_member (client_id, department_id, code, full_name, role, can_lead) values (cx, dx, 'X1', 'Other Worker', 'worker', true) returning id into x1;
+    insert into public.dim_member (client_id, code, full_name, role, job_title) values (c1, 'R1', 'A. Verma', 'reporter', 'shift lead') returning id into r1;
+    insert into public.dim_member (client_id, code, full_name, role, job_title) values (c1, 'P1', 'Sanjay Rao', 'poc', 'plant POC') returning id into p1;
+    insert into public.dim_member (client_id, code, full_name, role) values (cx, 'RX', 'Other Reporter', 'reporter') returning id into rx;
+    insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, poc_member_id, title, priority, created_at, sla_due_at)
+        values ('zz_T1', c1, s1, l1, dm, r1, p1, 'Pump tripping', 'high', now() - interval '3 hours', now() + interval '1 hour') returning id into t1;
+    insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, poc_member_id, title, priority)
+        values ('zz_T2', c1, s1, l1, dm, r1, p1, 'Valve leak', 'critical') returning id into t2;
+    insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title)
+        values ('zz_TX', cx, sx, lx, dx, rx, 'Furnace hot') returning id into tx;
 
-    -- Happy path: crew forms on zz_T1 (head + member), work starts when the head accepts.
-    insert into public.ticket_offers (ticket_id, member_id, offered_role, status, responded_at)
-        values ('zz_T1', 'zz_H1', 'crew_head', 'accepted', now()), ('zz_T1', 'zz_W1', 'crew_member', 'accepted', now());
-    insert into public.ticket_crew (ticket_id, member_id, role) values ('zz_T1', 'zz_H1', 'crew_head'), ('zz_T1', 'zz_W1', 'crew_member');
-    update public.tickets set status = 'in_progress', started_at = now() where id = 'zz_T1';
-    select crew_head_id into head from public.tickets where id = 'zz_T1';
-    if head is distinct from 'zz_H1' then
-        failures := failures || E'\n  - crew_head_id not synced on join (got ' || coalesce(head, 'null') || ')';
+    -- Happy path: crew forms on T1 (head + member); work starts when the head accepts.
+    insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role, status, offered_at, responded_at)
+        values (t1, c1, dm, h1, 'crew_head', 'accepted', now() - interval '170 minutes', now() - interval '168 minutes'),
+               (t1, c1, dm, w1, 'crew_member', 'accepted', now() - interval '170 minutes', now() - interval '165 minutes');
+    insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, role, joined_at)
+        values (t1, c1, dm, h1, 'crew_head', now() - interval '168 minutes'), (t1, c1, dm, w1, 'crew_member', now() - interval '165 minutes');
+    update public.fact_ticket set status = 'in_progress', started_at = now() - interval '168 minutes' where id = t1;
+    if (select crew_head_member_id from public.fact_ticket where id = t1) is distinct from h1 then
+        failures := failures || E'\n  - crew_head_member_id not synced on join';
     end if;
-    -- Open offers on zz_T2 used by the "must fail" cases.
-    insert into public.ticket_offers (ticket_id, member_id, offered_role) values ('zz_T2', 'zz_H1', 'crew_head'), ('zz_T2', 'zz_W1', 'crew_member');
-    insert into public.ticket_events (ticket_id, actor_id, event_type, to_status) values ('zz_T1', 'system', 'created', 'forming_crew');
+    -- Open offers on T2, used by the must-fail cases.
+    insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role)
+        values (t2, c1, dm, h1, 'crew_head'), (t2, c1, dm, w1, 'crew_member');
+    insert into public.fact_ticket_event (ticket_id, client_id, event_type, to_status) values (t1, c1, 'created', 'forming_crew');
 
-    -- Every bad statement must fail with the expected SQLSTATE.
+    cases := array[
+        ['second active crew head on one ticket', format($$insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, role) values (%s, %s, %s, %s, 'crew_head')$$, t1, c1, dm, h2), '23505'],
+        ['crew head without can_lead', format($$insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, role) values (%s, %s, %s, %s, 'crew_head')$$, t2, c1, dm, w1), '23514'],
+        ['crew-head offer to someone without can_lead', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_head')$$, t2, c1, dm, w2), '23514'],
+        ['two open crew-head offers on one ticket', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_head')$$, t2, c1, dm, h2), '23505'],
+        ['two open offers to one person on one ticket', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, dm, w1), '23505'],
+        ['offer to a worker from another department', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, dm, sf), '23514'],
+        ['offer tagged with the wrong department', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, ds, sf), '23503'],
+        ['offer to a worker from another client', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, dm, x1), '23514'],
+        ['offer to a reporter', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role) values (%s, %s, %s, %s, 'crew_member')$$, t2, c1, dm, r1), '23514'],
+        ['same person twice on one active crew', format($$insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, role) values (%s, %s, %s, %s, 'crew_member')$$, t1, c1, dm, w1), '23505'],
+        ['setting crew_head_member_id by hand', format($$update public.fact_ticket set crew_head_member_id = %s where id = %s$$, h2, t1), '23514'],
+        ['new ticket created with a crew head already set', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, crew_head_member_id, title) values ('zz_T9', %s, %s, %s, %s, %s, %s, 'x')$$, c1, s1, l1, dm, r1, h1), '23514'],
+        ['ticket using another client''s department', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title) values ('zz_T9', %s, %s, %s, %s, %s, 'x')$$, c1, s1, l1, dx, r1), '23503'],
+        ['ticket at a location of another site', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title) values ('zz_T9', %s, %s, %s, %s, %s, 'x')$$, c1, s1, lx, dm, r1), '23503'],
+        ['ticket raised by another client''s member', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title) values ('zz_T9', %s, %s, %s, %s, %s, 'x')$$, c1, s1, l1, dm, rx), '23503'],
+        ['duplicate ticket ref', format($$insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title) values ('zz_T1', %s, %s, %s, %s, %s, 'x')$$, c1, s1, l1, dm, r1), '23505'],
+        ['unknown priority', format($$update public.fact_ticket set priority = 'urgent' where id = %s$$, t2), '23514'],
+        ['awaiting POC without crew_resolved_at', format($$update public.fact_ticket set status = 'awaiting_poc' where id = %s$$, t1), '23514'],
+        ['closed without closed_at', format($$update public.fact_ticket set status = 'closed', crew_resolved_at = now() where id = %s$$, t1), '23514'],
+        ['in progress without started_at', format($$update public.fact_ticket set status = 'in_progress' where id = %s$$, t2), '23514'],
+        ['writing a computed measure', format($$update public.fact_ticket set resolve_hours = 1 where id = %s$$, t1), '428C9'],
+        ['editing the audit log', format($$update public.fact_ticket_event set event_type = 'tampered' where ticket_id = %s$$, t1), '42501'],
+        ['deleting from the audit log', format($$delete from public.fact_ticket_event where ticket_id = %s$$, t1), '42501'],
+        ['rating of 6', format($$insert into public.fact_ticket_review (ticket_id, client_id, reviewer_member_id, rating) values (%s, %s, %s, 6)$$, t1, c1, p1), '23514'],
+        ['ticket depending on itself', format($$insert into public.ticket_dependency (parent_ticket_id, child_ticket_id, client_id) values (%s, %s, %s)$$, t1, t1, c1), '23514'],
+        ['linking tickets of two clients', format($$insert into public.ticket_dependency (parent_ticket_id, child_ticket_id, client_id) values (%s, %s, %s)$$, t1, tx, c1), '23503'],
+        ['site environment other than hazardous/standard', format($$update public.dim_site set environment = 'toxic' where id = %s$$, s1), '23514'],
+        ['reporter marked can_lead', format($$update public.dim_member set can_lead = true where id = %s$$, r1), '23514'],
+        ['worker with no department', format($$update public.dim_member set department_id = null where id = %s$$, w1), '23514'],
+        ['duplicate member code in one client', format($$insert into public.dim_member (client_id, department_id, code, full_name, role) values (%s, %s, 'W1', 'Copy', 'worker')$$, c1, dm), '23505'],
+        ['accepted offer without a response time', format($$insert into public.fact_crew_offer (ticket_id, client_id, department_id, member_id, offered_role, status) values (%s, %s, %s, %s, 'crew_member', 'accepted')$$, t1, c1, dm, w2), '23514']
+    ];
+
     for i in 1 .. array_length(cases, 1) loop
+        total := total + 1;
         begin
             execute cases[i][2];
             failures := failures || E'\n  - NOT BLOCKED: ' || cases[i][1];
@@ -124,30 +113,67 @@ begin
         end;
     end loop;
 
-    -- Head hand-over: release H1, H2 joins as head; crew_head_id follows.
-    update public.ticket_crew set released_at = now() where ticket_id = 'zz_T1' and member_id = 'zz_H1';
-    select crew_head_id into head from public.tickets where id = 'zz_T1';
-    if head is not null then
-        failures := failures || E'\n  - crew_head_id not cleared on release (got ' || head || ')';
+    -- Calendar keys are filled in the client's time zone.
+    total := total + 1;
+    if (select created_date_key from public.fact_ticket where id = t2)
+       = to_char(now() at time zone 'Asia/Kolkata', 'YYYYMMDD')::integer
+       and (select offered_date_key from public.fact_crew_offer where ticket_id = t2 limit 1) is not null then
+        passed := passed + 1;
+    else
+        failures := failures || E'\n  - date keys not filled';
     end if;
-    insert into public.ticket_crew (ticket_id, member_id, role) values ('zz_T1', 'zz_H2', 'crew_head');
-    select crew_head_id into head from public.tickets where id = 'zz_T1';
-    if head is distinct from 'zz_H2' then
-        failures := failures || E'\n  - crew_head_id not synced on hand-over (got ' || coalesce(head, 'null') || ')';
+
+    -- Head hand-over: release H1, H2 joins as head; crew_head_member_id follows.
+    total := total + 1;
+    update public.fact_crew_assignment set released_at = now() where ticket_id = t1 and member_id = h1;
+    v := coalesce((select crew_head_member_id::text from public.fact_ticket where id = t1), 'null');
+    insert into public.fact_crew_assignment (ticket_id, client_id, department_id, member_id, role) values (t1, c1, dm, h2, 'crew_head');
+    if v = 'null' and (select crew_head_member_id from public.fact_ticket where id = t1) = h2 then
+        passed := passed + 1;
+    else
+        failures := failures || E'\n  - crew head hand-over not mirrored (after release: ' || v || ')';
     end if;
-    -- Crew head resolves, POC closes.
-    update public.tickets set status = 'awaiting_poc', crew_resolved_at = now() where id = 'zz_T1';
-    update public.tickets set status = 'closed', closed_at = now() where id = 'zz_T1';
-    insert into public.ticket_reviews (ticket_id, reviewer_id, rating) values ('zz_T1', 'zz_P1', 5);
+
+    -- Crew head resolves, POC closes; measures are computed by Postgres.
+    total := total + 1;
+    update public.fact_ticket set status = 'awaiting_poc', crew_resolved_at = now() - interval '30 minutes' where id = t1;
+    update public.fact_ticket set status = 'closed', closed_at = now() where id = t1;
+    select resolve_hours into n from public.fact_ticket where id = t1;
+    if n = 3.00
+       and (select minutes_to_start from public.fact_ticket where id = t1) = 12.00
+       and (select poc_verify_minutes from public.fact_ticket where id = t1) = 30.00
+       and (select sla_met from public.fact_ticket where id = t1)
+       and (select closed_date_key from public.fact_ticket where id = t1) is not null
+       and (select response_minutes from public.fact_crew_offer where ticket_id = t1 and member_id = h1) = 2.00 then
+        passed := passed + 1;
+    else
+        failures := failures || E'\n  - computed measures wrong (resolve_hours=' || coalesce(n::text, 'null') || ')';
+    end if;
+    insert into public.fact_ticket_review (ticket_id, client_id, reviewer_member_id, rating) values (t1, c1, p1, 5);
+
     -- Linked child ticket for a second department.
-    insert into public.tickets (id, client_id, site_id, department_id, raised_by, title, location)
-        values ('zz_T3', 'zz_C1', 'zz_S1', 'zz_DS', 'zz_R1', 'Safety check for leak', 'Tank farm');
-    insert into public.ticket_dependencies (parent_id, child_id) values ('zz_T2', 'zz_T3');
+    insert into public.fact_ticket (ref, client_id, site_id, location_id, department_id, raised_by_member_id, title)
+        values ('zz_T3', c1, s1, l1, ds, r1, 'Safety check for leak') returning id into t3;
+    insert into public.ticket_dependency (parent_ticket_id, child_ticket_id, client_id) values (t2, t3, c1);
+
+    -- Least privilege for the API roles.
+    total := total + 1;
+    if not has_table_privilege('anon', 'public.fact_ticket', 'select')
+       and not has_table_privilege('anon', 'public.dim_member', 'select')
+       and has_table_privilege('authenticated', 'public.fact_ticket', 'select')
+       and not has_table_privilege('authenticated', 'public.fact_ticket', 'insert')
+       and not has_table_privilege('authenticated', 'public.fact_ticket', 'update')
+       and not has_schema_privilege('authenticated', 'private', 'usage')
+       and has_table_privilege('service_role', 'public.fact_ticket', 'insert') then
+        passed := passed + 1;
+    else
+        failures := failures || E'\n  - API role privileges are not least-privilege';
+    end if;
 
     if failures = '' then
-        raise exception 'SCHEMA CHECKS PASSED: % of % (all fixture rows rolled back)', passed, array_length(cases, 1);
+        raise exception 'SCHEMA CHECKS PASSED: % of % (all fixture rows rolled back)', passed, total;
     else
-        raise exception 'SCHEMA CHECKS FAILED: % of % passed%', passed, array_length(cases, 1), failures;
+        raise exception 'SCHEMA CHECKS FAILED: % of % passed%', passed, total, failures;
     end if;
 end
 $checks$;

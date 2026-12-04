@@ -215,7 +215,7 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 | `dependencies` | issue A waits for issue B |
 | `report_keys` | idempotency for duplicate reports |
 
-> **Supabase: in progress.** The design is decided (`docs/plans/2026-12-03-supabase-database-design-plan.md`, v4) and the build follows `docs/plans/2026-12-04-supabase-build-plan.md`. Step 1 (core tables, keys, indexes, the one-crew-head rule) is live on the `eventrelay` Supabase project (`supabase/migrations/`). `store.py` still uses the SQLite tables above until step 4, so the app's behaviour has not changed yet.
+> **Supabase: in progress.** The design is decided (`docs/plans/2026-12-03-supabase-database-design-plan.md`, v4) and the build follows `docs/plans/2026-12-04-supabase-build-plan.md`. Step 1 is live on the `eventrelay` Supabase project as a **star schema** (v5): dimension tables `dim_client`, `dim_site`, `dim_location`, `dim_department`, `dim_member`, `dim_date` around fact tables `fact_ticket`, `fact_crew_offer`, `fact_crew_assignment`, `fact_ticket_event`, `fact_ticket_review` (`supabase/migrations/`). `store.py` still uses the SQLite tables above until step 4, so the app's behaviour has not changed yet.
 
 ---
 
@@ -251,3 +251,4 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 | 2026-12-01 | **Removed Fetch.ai / uAgents / Agentverse / ASI:One entirely.** Added LangGraph orchestration (`graph.py`), a free LLM chain (Gemini → Groq → guided form, `llm.py`), configurable events (departments, locations, crew and objective now live in the database, not in code), the input file `eventrelay_input.toml` and `run.py`. Old hackathon docs moved to `docs/archive/fetch-ai/`. Supabase schema design is pending discussion. |
 | 2026-12-01 | Simplified `eventrelay_input.toml` to one example of each block. The full 6-issue scenario moved to `examples/full_wedding_example.toml`. |
 | 2026-12-04 | Supabase design decided (per-ticket crews, linked child tickets for two departments, site environment = hazardous/standard). Build step 1 applied: the core schema on the `eventrelay` Supabase project, with database-enforced rules checked by `tests/sql/test_schema.sql`. No app behaviour change yet. |
+| 2026-12-04 | Database redesigned as a **star schema** following the Supabase Postgres best-practice rules: bigint keys with readable codes, a calendar dimension, per-row measures computed by Postgres, a private schema for helper functions, read-only access for signed-in users. 35 of 35 schema checks pass. No app behaviour change yet. |
