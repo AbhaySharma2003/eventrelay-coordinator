@@ -2,7 +2,7 @@
 title: Supabase build plan (migration, views, seed, store.py)
 type: plan
 date: 2026-12-04
-status: proposed - awaiting Abhay's approval
+status: in progress - step 1 done 2026-12-04 (project eventrelay, ydvoxafrafvwxiwhphnj, ap-south-1)
 design: docs/plans/2026-12-03-supabase-database-design-plan.md
 sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
 ---
@@ -27,7 +27,7 @@ The sample workbook needs a few things the design doc does not spell out yet:
 | Chat state (`data/conversations.db`) | Moves to a `conversation_state (actor, client_id, state jsonb)` table, so no SQLite remains. |
 
 ## Step 1: migration with tables, keys, indexes and the one-crew-head rule
-File: `supabase/migrations/20261204000100_core_schema.sql` (the Supabase CLI layout).
+File: `supabase/migrations/20261204122644_core_schema.sql` (the Supabase CLI layout).
 - Every table in the design doc, plus `department_sla`, `founders` and `conversation_state`. Foreign keys use `on delete restrict`, and allowed values are enforced with `check` constraints.
 - Rules enforced by the database, not just by the code:
   - **At most one active crew head per ticket:** a partial unique index on `ticket_crew (ticket_id) where role = 'crew_head' and released_at is null`.
@@ -83,8 +83,8 @@ Split into two commits, so the tests pass after each one:
 
 ## What I need from you
 1. **Approve or change the decisions table above.**
-2. **A Postgres to test against.** Recommended: install PostgreSQL 17 locally (free; run `winget install PostgreSQL.PostgreSQL.17` yourself, since it needs admin rights). Until then, I can check the SQL in steps 1 to 3 with PGlite, a Postgres that runs inside Node with no install, downloaded from npm (`@electric-sql/pglite`, about 3 MB) into my scratch folder. I will ask before downloading.
-3. **Your Supabase project** (step 2 of your list: free tier, Mumbai region). Put `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and `EVENTRELAY_DATABASE_URL` in `.env` yourself, never in chat. I apply the migrations to it only when you say so, after the local checks pass.
+2. **Testing happens on Supabase itself (decided 2026-12-04, no local Postgres).** Migrations are applied through the Supabase connector and also kept as files in `supabase/migrations/`, so the database can be rebuilt. The SQL checks run through the connector inside a transaction that is rolled back, so the database stays clean. The Python tests in step 4b connect to the same project through `EVENTRELAY_DATABASE_URL` and use their own throwaway schema. In GitHub Actions they use a free `postgres:17` service container.
+3. **A dedicated EventRelay Supabase project** (free tier, Mumbai `ap-south-1`). The only project on the connector today is OnePager, which EventRelay must not share. Put `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and `EVENTRELAY_DATABASE_URL` in `.env` yourself, never in chat.
 4. **`pip install psycopg[binary]`** into `.venv` in step 4b, added to `requirements.txt`.
 
 ## Out of scope here

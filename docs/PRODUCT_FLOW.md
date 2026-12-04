@@ -215,7 +215,7 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 | `dependencies` | issue A waits for issue B |
 | `report_keys` | idempotency for duplicate reports |
 
-> **Open item: Supabase database design.** The MVP database will be Supabase (Postgres), but **the schema is to be designed together before any migration**. The tables above are the starting point for that discussion, not the final design.
+> **Supabase: in progress.** The design is decided (`docs/plans/2026-12-03-supabase-database-design-plan.md`, v4) and the build follows `docs/plans/2026-12-04-supabase-build-plan.md`. Step 1 (core tables, keys, indexes, the one-crew-head rule) is live on the `eventrelay` Supabase project (`supabase/migrations/`). `store.py` still uses the SQLite tables above until step 4, so the app's behaviour has not changed yet.
 
 ---
 
@@ -223,7 +223,7 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 
 | Piece | Purpose | Free option |
 |---|---|---|
-| **Supabase** (after the schema discussion) | Persistent shared database | Supabase free tier |
+| **Supabase** (schema decided; being built) | Persistent shared database | Supabase free tier |
 | **FastAPI** service | One API for the web chat, the bot and the cron ping | open source |
 | **Own web UI** (last step; Telegram dropped) | Reporters report; crews get offers with Accept/Decline buttons | free |
 | **Web chat** | Report and track issues in a browser; organizer view | served by FastAPI |
@@ -250,3 +250,4 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 | 2026-12-01 | Initial version written from the code at commit `a0da482` (Fetch.ai/ASI:One architecture). |
 | 2026-12-01 | **Removed Fetch.ai / uAgents / Agentverse / ASI:One entirely.** Added LangGraph orchestration (`graph.py`), a free LLM chain (Gemini → Groq → guided form, `llm.py`), configurable events (departments, locations, crew and objective now live in the database, not in code), the input file `eventrelay_input.toml` and `run.py`. Old hackathon docs moved to `docs/archive/fetch-ai/`. Supabase schema design is pending discussion. |
 | 2026-12-01 | Simplified `eventrelay_input.toml` to one example of each block. The full 6-issue scenario moved to `examples/full_wedding_example.toml`. |
+| 2026-12-04 | Supabase design decided (per-ticket crews, linked child tickets for two departments, site environment = hazardous/standard). Build step 1 applied: the core schema on the `eventrelay` Supabase project, with database-enforced rules checked by `tests/sql/test_schema.sql`. No app behaviour change yet. |
