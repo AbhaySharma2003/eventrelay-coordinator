@@ -4,8 +4,9 @@
 
 [event]
 name = "Sharma-Verma Wedding"
-objective = "Fix guest problems fast, with a confirmed owner for each one"
+objective = "Fix guest problems fast, with a crew head for each one"
 organizer = "Priya Sharma"
+poc = "Kavita"                 # checks each fix, then closes or reopens the ticket
 number_of_departments = 1
 locations = ["Stage", "Dining Hall", "Entrance"]
 
@@ -13,13 +14,20 @@ locations = ["Stage", "Dining Hall", "Entrance"]
 name = "Audio"
 handles = "microphones and speakers"
 keywords = ["mic", "microphone", "speaker", "sound"]
+crew_size = 1                  # crew members who join the crew head (default 3)
 
 [[crew]]
 name = "Ravi"
 department = "Audio"
+can_lead = true                # can be the crew head
 response = "accept"            # test only: accept / decline / no_response
+
+[[crew]]
+name = "Sara"
+department = "Audio"
+response = "accept"
 
 [[issue]]
 reported_by = "Wedding planner"
 message = "The mic on the stage is not working"
-reporter_outcome = "confirm"   # test only: confirm / reopen_once / no_reply
+poc_outcome = "confirm"        # test only: confirm / reopen_once / no_reply

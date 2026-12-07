@@ -55,6 +55,33 @@ class InputValidationTests(unittest.TestCase):
         self.assertIn("response must be one of", text)
         self.assertIn('location "Roof" is not in [event] locations', text)
 
+    def test_poc_crew_size_and_can_lead_are_read(self):
+        raw = minimal(crew=[{"name": "Asha", "department": "AV", "can_lead": True}],
+                      department=[{"name": "AV", "keywords": ["mic"], "crew_size": 2}])
+        raw["event"]["poc"] = "Kavita"
+        config = validate(raw)
+        self.assertEqual("poc_kavita", config["event"]["poc_id"])
+        self.assertEqual(2, config["departments"][0]["crew_size"])
+        self.assertTrue(config["crew"][0]["can_lead"])
+        self.assertIsNone(validate(minimal())["event"]["poc_id"])
+
+    def test_bad_crew_settings_are_reported(self):
+        raw = minimal(crew=[{"name": "Asha", "department": "AV", "can_lead": "yes"}],
+                      department=[{"name": "AV", "keywords": ["mic"], "max_head_attempts": 0}],
+                      issue=[{"message": "x", "poc_outcome": "maybe"}])
+        raw["event"]["poc"] = "  "
+        text = self.problems(raw)
+        self.assertIn("max_head_attempts must be a whole number", text)
+        self.assertIn("available and can_lead must be true or false", text)
+        self.assertIn("[event] poc must be a person's name", text)
+        self.assertIn("poc_outcome must be one of", text)
+
+    def test_bad_crew_size_and_the_old_reporter_outcome_are_explained(self):
+        text = self.problems(minimal(department=[{"name": "AV", "crew_size": -1}],
+                                     issue=[{"message": "mic dead", "reporter_outcome": "confirm"}]))
+        self.assertIn("crew_size must be a whole number", text)
+        self.assertIn("reporter_outcome is now poc_outcome", text)
+
     def test_duplicate_crew_names_are_rejected(self):
         text = self.problems(minimal(crew=[{"name": "Asha", "department": "AV"},
                                            {"name": "asha", "department": "AV"}]))
@@ -70,9 +97,11 @@ class RunTests(unittest.TestCase):
             self.assertTrue((Path(out) / "run-report.md").exists())
             saved = json.loads((Path(out) / "run-report.json").read_text(encoding="utf-8"))
         outcomes = [result["outcome"] for result in report["results"]]
-        self.assertEqual(["closed", "closed", "closed", "closed", "escalated", "awaiting_confirmation"], outcomes)
-        self.assertEqual("Neha", report["results"][0]["issue"]["owner"])      # Arun declined
-        self.assertEqual("Pooja", report["results"][3]["issue"]["owner"])     # Vikram timed out
+        self.assertEqual(["closed", "closed", "closed", "closed", "escalated", "awaiting_poc"], outcomes)
+        first = report["results"][0]["issue"]
+        self.assertEqual(("Neha", ["Farah"]), (first["crew_head"], first["crew_members"]))  # Arun declined
+        self.assertEqual("Pooja", report["results"][3]["issue"]["crew_head"])               # Vikram timed out
+        self.assertEqual(1, report["results"][1]["issue"]["reopen_count"])
         self.assertEqual("Security", report["results"][4]["issue"]["department"])
         self.assertEqual(len(report["results"]), len(saved["results"]))
 

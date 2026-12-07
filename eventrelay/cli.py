@@ -5,7 +5,8 @@
 
 Each message goes through the LangGraph conversation turn: rules first, then a
 free LLM (if GEMINI_API_KEY or GROQ_API_KEY is set), then keyword fallback.
-Type "as <actor>" to switch who you are, e.g. "as staff_neha" or "as reporter_guest".
+Type "as <actor>" to switch who you are, e.g. "as staff_neha", "as reporter_guest"
+or "as poc_<name>" (the POC closes tickets; without a POC it is "as organizer_demo").
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ def make_service(input_path: Path, work_dir: str) -> ConversationService:
                        offer_timeout_seconds=config["timing"]["offer_timeout_seconds"],
                        resolution_timeout_seconds=config["timing"]["resolution_timeout_seconds"])
     store.configure_event(event["event_id"], event["name"], config["departments"], event["locations"],
-                          config["crew"], objective=event["objective"], location_aliases=event["location_aliases"])
+                          config["crew"], objective=event["objective"], poc_id=event["poc_id"],
+                          location_aliases=event["location_aliases"])
     return ConversationService(Path(work_dir) / "conversations.db", store, event_id=event["event_id"])
 
 
@@ -56,7 +58,8 @@ def main():
     providers = [p["name"] for p in configured_providers()]
     print(f"EventRelay — {service.profile()['name']}")
     print("Language understanding: " + (" → ".join(providers) if providers else "keyword rules (no LLM key set)"))
-    print('Type "as staff_<name>" to act as crew, "exit" to quit.')
+    print(f'Type "as staff_<name>" to act as crew, "as {service.profile()["poc_id"]}" to close tickets as the POC, '
+          '"exit" to quit.')
     while True:
         try:
             text = input(f"\n[{actor}] ").strip()

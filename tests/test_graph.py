@@ -46,7 +46,7 @@ class GraphTests(unittest.TestCase):
 
     def case(self, message, outcome="confirm", **extra):
         return {"number": 1, "reporter": "Guest", "reporter_id": "reporter_guest", "message": message,
-                "request_id": "case-" + message[:12], "reporter_outcome": outcome, **extra}
+                "request_id": "case-" + message[:12], "poc_outcome": outcome, **extra}
 
     # ---- conversation graph -------------------------------------------
     def test_turn_without_llm_uses_keywords(self):
@@ -67,7 +67,7 @@ class GraphTests(unittest.TestCase):
     def test_turn_with_llm_uses_its_intent(self):
         turn = build_conversation_graph(self.service)
         intent = {"action": "report", "category": "power", "location": "Entrance",
-                  "summary": "Lights are off", "priority": "normal", "provider": "gemini"}
+                  "summary": "Lights are off", "priority": "medium", "provider": "gemini"}
         with patch.object(graph_module, "llm_available", return_value=True), \
                 patch.object(graph_module, "extract_intent", return_value=intent):
             response = turn.invoke({"actor": "reporter_a", "text": "batti chali gayi entrance pe"})["response"]
@@ -83,34 +83,38 @@ class GraphTests(unittest.TestCase):
             self.assertEqual("card", turn.invoke({"actor": "a", "text": card})["response"]["interpreted_by"])
 
     # ---- lifecycle graph ----------------------------------------------
-    def test_happy_path_closes_with_reporter_confirmation(self):
+    def test_happy_path_forms_the_crew_and_closes_after_the_poc_check(self):
         state = run_issue(self.lifecycle(), self.case("The microphone is silent at the Stage."))
         self.assertEqual("closed", state["outcome"])
-        self.assertEqual(["report", "accept", "start work", "report done", "confirm resolved"],
+        self.assertEqual(["report", "accept crew head offer", "accept crew member offer",
+                          "mark resolved (crew head)", "check and close"],
                          [step["action"] for step in state["steps"]])
+        issue = self.store.issue(state["issue"]["issue_id"])
+        self.assertEqual(["Ravi", "Sara"], [seat["name"] for seat in issue["crew"]])
 
-    def test_decline_routes_to_backup(self):
-        state = run_issue(self.lifecycle({"staff_arun": "decline"}),
+    def test_a_declining_member_does_not_stop_the_work(self):
+        state = run_issue(self.lifecycle({"staff_neha": "decline"}),
                           self.case("Drinking water has run out in the Dining Hall"))
         self.assertEqual("closed", state["outcome"])
-        self.assertEqual("Neha", self.store.issue(state["issue"]["issue_id"])["assigned_to_name"])
+        issue = self.store.issue(state["issue"]["issue_id"])
+        self.assertEqual(("Arun", 0), (issue["crew_head_name"], issue["members_joined"]))
 
-    def test_no_response_times_out_to_backup(self):
+    def test_a_silent_crew_head_times_out_and_the_ticket_escalates(self):
         state = run_issue(self.lifecycle({"staff_vikram": "no_response"}),
                           self.case("Power is out at the Entrance"))
-        self.assertIn("no response (offer timed out)", [step["action"] for step in state["steps"]])
-        self.assertEqual("Pooja", state["issue"]["assigned_to_name"])
+        self.assertIn("no response to crew head offer (timed out)", [step["action"] for step in state["steps"]])
+        self.assertEqual("escalated", state["outcome"])   # Pooja cannot lead in the preset
 
-    def test_everyone_declining_escalates(self):
-        state = run_issue(self.lifecycle({"staff_meena": "decline", "staff_kiran": "decline"}),
+    def test_a_declining_head_with_no_other_lead_escalates(self):
+        state = run_issue(self.lifecycle({"staff_meena": "decline"}),
                           self.case("A spill needs cleanup at the Entrance"))
         self.assertEqual("escalated", state["outcome"])
 
-    def test_reopen_keeps_the_same_issue_id(self):
+    def test_poc_reopen_keeps_the_same_ticket_and_crew_head(self):
         state = run_issue(self.lifecycle(), self.case("The microphone is silent at the Stage.", "reopen_once"))
         self.assertEqual("closed", state["outcome"])
-        events = [item["event"] for item in self.store.issue(state["issue"]["issue_id"])["history"]]
-        self.assertEqual(1, events.count("reopened"))
+        issue = self.store.issue(state["issue"]["issue_id"])
+        self.assertEqual((1, "Ravi"), (issue["reopen_count"], issue["crew_head_name"]))
         self.assertEqual(1, len(self.store.list_issues("wedding-demo")))
 
     def test_unclear_report_uses_supplied_answer(self):
@@ -123,9 +127,9 @@ class GraphTests(unittest.TestCase):
         self.assertEqual("needs_clarification", state["outcome"])
         self.assertEqual([], self.store.list_issues("wedding-demo"))
 
-    def test_no_reply_leaves_issue_awaiting_confirmation(self):
+    def test_no_reply_leaves_the_ticket_awaiting_the_poc(self):
         state = run_issue(self.lifecycle(), self.case("The microphone is silent at the Stage.", "no_reply"))
-        self.assertEqual("awaiting_confirmation", state["outcome"])
+        self.assertEqual("awaiting_poc", state["outcome"])
 
 
 if __name__ == "__main__":

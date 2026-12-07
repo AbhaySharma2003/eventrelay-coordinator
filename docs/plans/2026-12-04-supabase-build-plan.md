@@ -2,7 +2,7 @@
 title: Supabase build plan (migration, views, seed, store.py)
 type: plan
 date: 2026-12-04
-status: in progress - steps 1 (star schema v5), 2 (views + RLS) and 3 (seed) done on 2026-12-04; step 4a next
+status: in progress - steps 1 (star schema v5), 2 (views + RLS) and 3 (seed) done on 2026-12-04; step 4a (crew formation on SQLite) done on 2026-12-07; step 4b next
 design: docs/plans/2026-12-03-supabase-database-design-plan.md
 sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
 ---
@@ -75,7 +75,7 @@ File: `supabase/seed.sql` (**done 2026-12-04**, loaded on Supabase; it refuses t
 ## Step 4: crew formation and Supabase in `store.py`
 Split into two commits, so the tests pass after each one:
 
-**4a. Behaviour first, still on SQLite.** Replace "offer to ranked staff one by one" with per-ticket crew formation, keeping the same public methods where they still make sense:
+**4a. Behaviour first, still on SQLite** (**done 2026-12-07**; 118 tests pass). Replace "offer to ranked staff one by one" with per-ticket crew formation, keeping the same public methods where they still make sense:
 - A new ticket starts as `forming_crew`. At the same moment, the head role goes to the best available `can_lead` member and the member role goes to N available members (`departments.default_crew_size`).
 - Work starts when the head accepts: status becomes `in_progress` and `started_at` is set. Members join as they accept, and the ticket never waits for them.
 - A rejection or timeout offers the same role to the next available person. After `max_head_attempts` (default 3) with no head, the ticket is escalated to the POC.
@@ -83,6 +83,14 @@ Split into two commits, so the tests pass after each one:
 - The crew head marks the ticket resolved (`awaiting_poc`). The POC closes it or reopens it. A reopen increments `reopen_count` and goes back to `in_progress` with the same head. On closure the crew is released.
 - A two-department problem becomes a parent ticket in `blocked` plus one child ticket per department.
 - Router, graph, CLI, `run.py`, the input TOML (`can_lead`, `crew_size`, `poc`) and `docs/PRODUCT_FLOW.md` are updated to match. Tests about the old one-by-one offer flow and reporter confirmation are rewritten for the new rules. The count may change from 95, and I will list which tests changed and why.
+- **As built:**
+  - SQLite gains `offers` (one row per role offered to one person, each person at most once per ticket) and `crew` (one seat per acceptance), shaped like `fact_crew_offer` and `fact_crew_assignment`; `attempts` is gone. An old database file is refused with a message to delete it.
+  - Statuses `forming_crew` / `in_progress` / `awaiting_poc` / `closed` / `blocked` and priorities `low` / `medium` / `high` / `critical` (`normal` / `urgent` still accepted as `medium` / `high`) now match Supabase.
+  - The `start` step is removed; `acknowledge` no longer takes a version, because the open offer is the guard. New offers, members joining and organizer reviews do not bump the ticket version.
+  - Member offers go to people who cannot lead first, so leads stay free as backup crew heads. Each deadline check also lets open tickets fill empty roles, so an escalated ticket gets a head offer when a lead becomes free.
+  - The input file gains `[event] poc`, `crew_size`, `max_head_attempts`, `can_lead` and `poc_outcome`; the old `reporter_outcome` is refused with a rename message.
+  - Tests: `test_store.py` was rewritten around a chemical-plant event (28 tests: formation, rollover, escalation, POC closure, parent tickets, review, configuration). Router, graph and runner tests changed from reporter confirmation and `start` to crew heads and the POC; new tests cover a two-department report, `poc` / `crew_size` / `can_lead` input, and four-level LLM priorities. 95 → 113, then 118 after the code review (the head role keeps going after `max_head_attempts` escalates; a reopen releases crew now busy elsewhere; malformed LLM priorities/categories are refused; priority ordering and input checks tested).
+  - Not in 4a: SLA targets (`department_sla`) and notifications, which come with 4b.
 
 **4b. Storage swap to Postgres.** `store.py` talks to Postgres through `psycopg` (free), and the connection string comes from `EVENTRELAY_DATABASE_URL` in `.env`. Transactions use `select ... for update` plus the existing `version` column for optimistic locking. SQLite is removed.
 - Tests need a Postgres: on your machine, the URL in `.env`; in GitHub Actions, a free `postgres:17` service container. Each test run uses a throwaway schema.

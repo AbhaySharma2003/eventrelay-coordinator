@@ -47,6 +47,22 @@ class LLMTests(unittest.TestCase):
         with patch.object(llm, "_complete", lambda *args: next(answers)):
             self.assertEqual("groq", extract_intent("mic", CONTEXT)["provider"])
 
+    def test_priorities_use_four_levels_and_several_departments_are_checked(self):
+        legacy = json.dumps({"action": "report", "category": "audio", "priority": "urgent",
+                             "categories": ["audio", "cleanup"]})
+        with patch.object(llm, "_complete", lambda *args: legacy):
+            intent = extract_intent("mic dead and a spill", CONTEXT)
+        self.assertEqual(("high", ["audio", "cleanup"]), (intent["priority"], intent["categories"]))
+        unknown = json.dumps({"action": "report", "category": "audio", "categories": ["audio", "power"]})
+        with patch.object(llm, "_complete", lambda *args: unknown):
+            with self.assertRaises(LLMError):
+                extract_intent("mic dead and no power", CONTEXT)
+        for bad in ({"categories": [["audio"], "cleanup"]}, {"priority": ["high"]}):
+            reply = json.dumps({"action": "report", "category": "audio", **bad})
+            with patch.object(llm, "_complete", lambda *args, reply=reply: reply):
+                with self.assertRaises(LLMError):
+                    extract_intent("mic dead and a spill", CONTEXT)
+
     def test_fenced_json_is_accepted(self):
         with patch.object(llm, "_complete", lambda *args: "```json\n" + GOOD + "\n```"):
             self.assertEqual("Stage", extract_intent("mic", CONTEXT)["location"])

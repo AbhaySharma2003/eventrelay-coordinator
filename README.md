@@ -1,6 +1,6 @@
 # EventRelay
 
-EventRelay coordinates event-day problems across the departments working an event. Someone reports a problem in plain words. EventRelay finds the responsible department and location, offers the job to that department's crew in order, and waits for an explicit acceptance. It follows up or escalates to the organizer, and closes the issue only when the reporter confirms it is fixed.
+EventRelay coordinates problems across the departments of a busy operation (a chemical plant, a venue, an event). Someone reports a problem in plain words. EventRelay finds the responsible department and location, then forms a crew for that ticket: it offers the crew-head role and N crew-member roles in parallel and waits for each explicit acceptance. Work starts as soon as the crew head accepts; a rejection or timeout passes the role to the next free person. It follows up or escalates to the POC, and closes the ticket only after the POC checks the crew head's fix.
 
 **How it works, step by step:** [docs/PRODUCT_FLOW.md](docs/PRODUCT_FLOW.md)
 

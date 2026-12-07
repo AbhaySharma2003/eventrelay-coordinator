@@ -1,9 +1,9 @@
 # =====================================================================
-#  EventRelay FULL example (5 departments, 10 crew, 6 issues)
+#  EventRelay FULL example (5 departments, 13 crew, 6 issues)
 #
 #  A fuller version of eventrelay_input.toml that shows every option:
-#  location aliases, timing, unavailable crew, decline / no_response,
-#  clarification answers, reopen and no-reply.
+#  location aliases, timing, a POC, crew heads and crew sizes, unavailable
+#  crew, decline / no_response, clarification answers, reopen and no-reply.
 #
 #  Run it:  python run.py examples/full_wedding_example.toml
 #
@@ -16,8 +16,12 @@
 # ---------------------------------------------------------------------
 [event]
 name = "Sharma-Verma Wedding Reception"
-objective = "Every guest problem gets an accountable crew owner within minutes and is closed only when the guest confirms it is fixed."
+objective = "Every guest problem gets a crew head within minutes and is closed only after the POC checks the fix."
 organizer = "Priya Sharma (event coordinator)"
+
+# The POC (point of contact) checks each fix, then closes the ticket or
+# reopens it. Leave it out and the organizer does this.
+poc = "Kavita (venue manager)"
 
 # How many departments you are filling in below. Must match the
 # number of [[department]] blocks.
@@ -41,8 +45,8 @@ locations = ["Stage", "Dining Hall", "Entrance", "Washrooms", "Parking"]
 #  TIMING
 # ---------------------------------------------------------------------
 [timing]
-crew_response_minutes = 1   # a crew member must accept or decline within this time
-follow_up_minutes = 5       # after accepting, organizer is alerted if not done by then
+crew_response_minutes = 1   # each person must accept or decline their offer within this time
+follow_up_minutes = 5       # after the crew head accepts, the POC is alerted if not resolved by then
 
 
 # ---------------------------------------------------------------------
@@ -51,39 +55,51 @@ follow_up_minutes = 5       # after accepting, organizer is alerted if not done 
 #  name      : department name
 #  handles   : what kind of problems it handles (shown to guests)
 #  keywords  : words in a message that point to this department
+#  crew_size : optional - crew members who join the crew head on each
+#              ticket (default 3). Work never waits for them.
+#  max_head_attempts : optional - crew-head offers before the ticket is
+#              escalated to the POC (default 3)
 # ---------------------------------------------------------------------
 [[department]]
 name = "Hospitality"
 handles = "drinking water and refreshments"
 keywords = ["drinking water", "water bottles", "refill", "refreshment", "juice", "pani"]
+crew_size = 1
 
 [[department]]
 name = "Audio"
 handles = "microphones, speakers and music"
 keywords = ["mic", "microphone", "speaker", "sound", "audio", "music", "awaaz"]
+crew_size = 2
 
 [[department]]
 name = "Facilities"
 handles = "power, lights and AC"
 keywords = ["power", "light", "lights", "electricity", "ac", "fan", "generator"]
+crew_size = 1
 
 [[department]]
 name = "Housekeeping"
 handles = "spills, cleaning and washrooms"
 keywords = ["spill", "spilled", "cleaning", "cleanup", "dirty", "trash", "wet floor"]
+crew_size = 1
 
 [[department]]
 name = "Security"
 handles = "crowd, parking and safety"
 keywords = ["security", "crowd", "parking", "stranger", "blocked car"]
+crew_size = 1
 
 
 # ---------------------------------------------------------------------
 #  CREW MEMBERS  (one [[crew]] block per person)
 #
 #  department : must match a department name above
+#  can_lead   : true if this person can be the crew head. If nobody in a
+#               department has it, the first person listed leads.
 #  Order matters: inside a department, the first person listed is asked
-#  first, then the next one (backup), and so on.
+#  first, then the next one, and so on. Crew-member offers go to people
+#  who cannot lead first.
 #  available  : true / false  (false = never asked)
 #  response   : FOR THE TEST RUN ONLY - how this person replies to a job:
 #               "accept", "decline" or "no_response"
@@ -91,16 +107,24 @@ keywords = ["security", "crowd", "parking", "stranger", "blocked car"]
 [[crew]]
 name = "Arun"
 department = "Hospitality"
+can_lead = true
 response = "decline"
 
 [[crew]]
 name = "Neha"
+department = "Hospitality"
+can_lead = true
+response = "accept"
+
+[[crew]]
+name = "Farah"
 department = "Hospitality"
 response = "accept"
 
 [[crew]]
 name = "Ravi"
 department = "Audio"
+can_lead = true
 response = "accept"
 
 [[crew]]
@@ -109,12 +133,24 @@ department = "Audio"
 response = "accept"
 
 [[crew]]
+name = "Joseph"
+department = "Audio"
+response = "accept"
+
+[[crew]]
 name = "Vikram"
 department = "Facilities"
+can_lead = true
 response = "no_response"
 
 [[crew]]
 name = "Pooja"
+department = "Facilities"
+can_lead = true
+response = "accept"
+
+[[crew]]
+name = "Suresh"
 department = "Facilities"
 response = "accept"
 
@@ -131,11 +167,13 @@ response = "accept"
 [[crew]]
 name = "Imran"
 department = "Security"
+can_lead = true
 available = false
 
 [[crew]]
 name = "Deepak"
 department = "Security"
+can_lead = true
 response = "decline"
 
 
@@ -146,36 +184,37 @@ response = "decline"
 #  message          : exactly what they would type
 #  department       : optional - the answer if EventRelay asks "what kind of issue?"
 #  location         : optional - the answer if EventRelay asks "where?"
-#  reporter_outcome : FOR THE TEST RUN ONLY - what the reporter does when the
-#                     crew says it is done: "confirm", "reopen_once" or "no_reply"
+#  poc_outcome      : FOR THE TEST RUN ONLY - what the POC does when the crew
+#                     head marks it resolved: "confirm" (close it),
+#                     "reopen_once" or "no_reply"
 # ---------------------------------------------------------------------
 [[issue]]
 reported_by = "Bride's uncle"
 message = "Drinking water has run out at the food counter"
-reporter_outcome = "confirm"
+poc_outcome = "confirm"
 
 [[issue]]
 reported_by = "Wedding planner"
 message = "The mic on the main stage keeps cutting out, ceremony starts in 10 minutes!"
-reporter_outcome = "reopen_once"
+poc_outcome = "reopen_once"
 
 [[issue]]
 reported_by = "Guest"
 message = "There is water all over the floor near the toilet"
 department = "Housekeeping"
-reporter_outcome = "confirm"
+poc_outcome = "confirm"
 
 [[issue]]
 reported_by = "Groom's friend"
 message = "Lights went off at the entrance"
-reporter_outcome = "confirm"
+poc_outcome = "confirm"
 
 [[issue]]
 reported_by = "Valet"
 message = "A stranger's blocked car is stopping guests from leaving the car park"
-reporter_outcome = "confirm"
+poc_outcome = "confirm"
 
 [[issue]]
 reported_by = "Aunty ji"
 message = "Stage pe speaker se awaaz nahi aa rahi"
-reporter_outcome = "no_reply"
+poc_outcome = "no_reply"

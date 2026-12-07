@@ -28,7 +28,7 @@ def main() -> int:
     for result in report["results"]:
         issue = result["issue"]
         where = f"{issue['issue_id']} {issue['department']} @ {issue['location']}" if issue else "not created"
-        owner = f" (owner: {issue['owner']})" if issue and issue["owner"] else ""
+        owner = f" (crew head: {issue['crew_head']})" if issue and issue["crew_head"] else ""
         print(f"  {result['number']}. {where}: {OUTCOME_LABELS.get(result['outcome'], result['outcome'])}{owner}")
     print("\nTotals: " + ", ".join(f"{OUTCOME_LABELS.get(k, k)} = {v}" for k, v in report["totals"].items()))
     print(f"Full report: {Path(report['output_dir']) / 'run-report.md'}")

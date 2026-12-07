@@ -7,9 +7,10 @@ Two graphs:
   guided_form when the LLM was needed but failed.
 
 * ``build_lifecycle_graph`` drives ONE issue from report to an end state for a
-  simulation run. Crew and reporter behaviour come from the input file. In a
-  live deployment these "act" nodes become LangGraph interrupts that wait for
-  real people.
+  simulation run: crew offers answered, the crew head marks it resolved, the
+  POC closes or reopens it. Crew and POC behaviour come from the input file.
+  In a live deployment these "act" nodes become LangGraph interrupts that wait
+  for real people.
 
 ``store.py`` stays the single source of truth for issue state. The graphs
 decide *what happens next and who acts*. They never change state directly.
@@ -97,7 +98,7 @@ def build_conversation_graph(service: ConversationService):
 # --------------------------------------------------------------------------
 
 class IssueState(TypedDict, total=False):
-    case: dict                   # one [[issues]] entry from the input file
+    case: dict                   # one [[issue]] entry from the input file
     issue: dict | None           # latest store snapshot
     pending_form: dict | None    # clarification card, when one was asked
     reopened: int
@@ -115,11 +116,22 @@ def _step(state: IssueState, actor: str, action: str, response: dict) -> list:
     return [*state.get("steps", []), entry]
 
 
+def outcome_of(issue: dict | None) -> str:
+    """The run outcome: the status, except a ticket nobody would lead is 'escalated'."""
+    if issue is None:
+        return "needs_clarification"
+    if issue["status"] == "forming_crew" and issue["escalated"]:
+        return "escalated"
+    return issue["status"]
+
+
 def build_lifecycle_graph(service: ConversationService, crew_behaviour: dict[str, str],
-                          advance_clock: Callable[[float], None], offer_timeout: float):
+                          advance_clock: Callable[[float], None], offer_timeout: float,
+                          poc_name: str = "POC"):
     """crew_behaviour maps staff_id -> accept | decline | no_response."""
     turn = build_conversation_graph(service)
     event_id = service.event_id
+    poc_id = service.profile()["poc_id"]
 
     def say(actor: str, text: str, request_id: str | None = None) -> dict:
         return turn.invoke({"actor": actor, "text": text, "request_id": request_id})["response"]
@@ -146,54 +158,53 @@ def build_lifecycle_graph(service: ConversationService, crew_behaviour: dict[str
                 "pending_form": card if card.get("kind") == "form" else None}
 
     def crew_decision(state: IssueState) -> IssueState:
-        issue = state["issue"]
-        staff = issue["offered_to"]
-        name = issue["offered_to_name"]
-        behaviour = crew_behaviour.get(staff, "accept")
-        if behaviour == "no_response":
+        """Everyone with an open offer answers it; silent people time out together."""
+        issue_id = state["issue"]["issue_id"]
+        steps = state.get("steps", [])
+        silent = []
+        for offer in state["issue"]["offers"]:
+            role = offer["role"].replace("_", " ")
+            behaviour = crew_behaviour.get(offer["staff_id"], "accept")
+            if behaviour == "no_response":
+                silent.append(offer)
+                continue
+            response = service.staff_response(issue_id, offer["staff_id"], behaviour)
+            steps = _step({"steps": steps}, offer["staff_name"], f"{behaviour} {role} offer", response)
+        if silent:
             advance_clock(offer_timeout + 1)
             service.store.tick(event_id)
-            current = service.store.issue(issue["issue_id"])
-            response = service._render(current, f"{name} did not respond before the offer deadline.")
-            return {"issue": current, "steps": _step(state, name, "no response (offer timed out)", response)}
-        response = service.staff_response(issue["issue_id"], staff, behaviour, issue["version"])
-        return {"issue": response.get("issue"), "steps": _step(state, name, behaviour, response)}
+            response = service._render(service.store.issue(issue_id))
+            for offer in silent:
+                steps = _step({"steps": steps}, offer["staff_name"],
+                              f"no response to {offer['role'].replace('_', ' ')} offer (timed out)", response)
+        return {"issue": service.store.issue(issue_id), "steps": steps}
 
     def work(state: IssueState) -> IssueState:
         issue = state["issue"]
-        staff = issue["assigned_to"]
-        name = issue["assigned_to_name"]
-        steps = state.get("steps", [])
-        if issue["status"] == "accepted":
-            response = say(staff, json.dumps({"action": "start", "issue_id": issue["issue_id"],
-                                              "version": issue["version"]}))
-            issue = response["issue"]
-            steps = _step({"steps": steps}, name, "start work", response)
-        response = say(staff, json.dumps({"action": "done", "issue_id": issue["issue_id"],
-                                          "version": issue["version"],
-                                          "note": f"{name} reports the work complete (simulated)."}))
-        return {"issue": response["issue"], "steps": _step({"steps": steps}, name, "report done", response)}
+        name = issue["crew_head_name"]
+        response = say(issue["crew_head_id"], json.dumps({
+            "action": "done", "issue_id": issue["issue_id"], "version": issue["version"],
+            "note": f"{name} (crew head) reports the work resolved (simulated)."}))
+        return {"issue": response["issue"], "steps": _step(state, name, "mark resolved (crew head)", response)}
 
-    def reporter_decision(state: IssueState) -> IssueState:
+    def poc_decision(state: IssueState) -> IssueState:
         case = state["case"]
         issue = state["issue"]
-        wants_reopen = case["reporter_outcome"] == "reopen_once" and not state.get("reopened")
-        if case["reporter_outcome"] == "no_reply":
-            return {"outcome": "awaiting_confirmation"}
+        if case["poc_outcome"] == "no_reply":
+            return {"outcome": "awaiting_poc"}
+        wants_reopen = case["poc_outcome"] == "reopen_once" and not state.get("reopened")
         action = "reopen" if wants_reopen else "confirm"
         payload = {"action": action, "issue_id": issue["issue_id"], "version": issue["version"]}
         if wants_reopen:
-            payload["note"] = "The reporter says the problem is still there."
-        response = say(case["reporter_id"], json.dumps(payload))
+            payload["note"] = "The POC found the problem is still there."
+        response = say(poc_id, json.dumps(payload))
         return {"issue": response.get("issue"), "reopened": state.get("reopened", 0) + int(wants_reopen),
-                "steps": _step(state, case["reporter"], "still a problem (reopen)" if wants_reopen else "confirm resolved",
-                               response)}
+                "steps": _step(state, poc_name, "reopen" if wants_reopen else "check and close", response)}
 
     def finish(state: IssueState) -> IssueState:
         if state.get("outcome"):
             return {}
-        issue = state.get("issue")
-        return {"outcome": issue["status"] if issue else "needs_clarification"}
+        return {"outcome": outcome_of(state.get("issue"))}
 
     def next_step(state: IssueState) -> str:
         if state.get("outcome"):
@@ -201,12 +212,13 @@ def build_lifecycle_graph(service: ConversationService, crew_behaviour: dict[str
         issue = state.get("issue")
         if issue is None:
             return "clarify" if state.get("pending_form") and not state.get("clarified") else "finish"
-        return {"offered": "crew_decision", "accepted": "work", "in_progress": "work",
-                "awaiting_confirmation": "reporter_decision"}.get(issue["status"], "finish")
+        if issue["offers"] and issue["status"] in ("forming_crew", "in_progress"):
+            return "crew_decision"
+        return {"in_progress": "work", "awaiting_poc": "poc_decision"}.get(issue["status"], "finish")
 
     graph = StateGraph(IssueState)
     for name, node in (("report", report), ("clarify", clarify), ("crew_decision", crew_decision),
-                       ("work", work), ("reporter_decision", reporter_decision), ("finish", finish)):
+                       ("work", work), ("poc_decision", poc_decision), ("finish", finish)):
         graph.add_node(name, node)
     # Only the transitions that can really happen are declared, so the drawn
     # graph (graph.get_graph().draw_mermaid()) is an accurate flow diagram.
@@ -214,8 +226,8 @@ def build_lifecycle_graph(service: ConversationService, crew_behaviour: dict[str
         "report": ("clarify", "crew_decision", "finish"),
         "clarify": ("crew_decision", "finish"),
         "crew_decision": ("crew_decision", "work", "finish"),
-        "work": ("reporter_decision", "finish"),
-        "reporter_decision": ("crew_decision", "finish"),
+        "work": ("poc_decision", "finish"),
+        "poc_decision": ("crew_decision", "work", "finish"),
     }
 
     def router_for(targets):

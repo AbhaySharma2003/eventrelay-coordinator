@@ -9,10 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 import tomllib
 
-from .store import slug
+from .store import DEFAULT_CREW_SIZE, DEFAULT_MAX_HEAD_ATTEMPTS, slug
 
 CREW_RESPONSES = ("accept", "decline", "no_response")
-REPORTER_OUTCOMES = ("confirm", "reopen_once", "no_reply")
+POC_OUTCOMES = ("confirm", "reopen_once", "no_reply")
 
 
 class InputError(Exception):
@@ -23,6 +23,10 @@ class InputError(Exception):
 
 def _blank(value) -> bool:
     return not isinstance(value, str) or not value.strip()
+
+
+def _whole(value, minimum: int) -> bool:
+    return type(value) is int and minimum <= value <= 50
 
 
 def load_input(path: str | Path) -> dict:
@@ -59,6 +63,10 @@ def validate(raw: dict) -> dict:
     for alias, target in aliases.items():
         if target not in locations:
             problems.append(f"[event.location_aliases] \"{alias}\" points to \"{target}\", which is not in locations.")
+    poc = event.get("poc")
+    if poc is not None and (_blank(poc) or not slug(poc)):
+        problems.append("[event] poc must be a person's name, or leave it out to let the organizer close tickets.")
+        poc = None
 
     # ---- departments -----------------------------------------------------
     departments = []
@@ -79,10 +87,20 @@ def validate(raw: dict) -> dict:
         if not isinstance(keywords, list) or any(_blank(word) for word in keywords):
             problems.append(f"Department \"{name}\": keywords must be a list of words, e.g. [\"mic\", \"speaker\"].")
             keywords = []
+        crew_size = item.get("crew_size", DEFAULT_CREW_SIZE)
+        if not _whole(crew_size, 0):
+            problems.append(f"Department \"{name}\": crew_size must be a whole number from 0 to 50 "
+                            "(crew members who join the crew head).")
+            crew_size = DEFAULT_CREW_SIZE
+        attempts = item.get("max_head_attempts", DEFAULT_MAX_HEAD_ATTEMPTS)
+        if not _whole(attempts, 1):
+            problems.append(f"Department \"{name}\": max_head_attempts must be a whole number from 1 to 50.")
+            attempts = DEFAULT_MAX_HEAD_ATTEMPTS
         seen[department_id] = name
         departments.append({"department_id": department_id, "name": name,
                             "handles": (item.get("handles") or "").strip(),
-                            "keywords": [word.strip() for word in keywords]})
+                            "keywords": [word.strip() for word in keywords],
+                            "crew_size": crew_size, "max_head_attempts": attempts})
     if not departments_raw:
         problems.append("Add at least one [[department]] block.")
     expected = event.get("number_of_departments")
@@ -114,12 +132,14 @@ def validate(raw: dict) -> dict:
             problems.append(f"Crew member \"{name}\": response must be one of {', '.join(CREW_RESPONSES)}.")
             continue
         available = item.get("available", True)
-        if type(available) is not bool:
-            problems.append(f"Crew member \"{name}\": available must be true or false.")
+        can_lead = item.get("can_lead", False)
+        if type(available) is not bool or type(can_lead) is not bool:
+            problems.append(f"Crew member \"{name}\": available and can_lead must be true or false.")
             continue
         staff_ids.add(staff_id)
         behaviour[staff_id] = response
-        crew.append({"staff_id": staff_id, "name": name, "department_id": department_id, "available": available})
+        crew.append({"staff_id": staff_id, "name": name, "department_id": department_id,
+                     "available": available, "can_lead": can_lead})
     for department_id, name in seen.items():
         if not any(member["department_id"] == department_id for member in crew):
             problems.append(f"Department \"{name}\" has no crew members. Issues for it will always escalate.")
@@ -131,11 +151,15 @@ def validate(raw: dict) -> dict:
             problems.append(f"Issue #{index} has no message.")
             continue
         reporter = (item.get("reported_by") or "Guest").strip() or "Guest"
+        if "reporter_outcome" in item:
+            problems.append(f"Issue #{index}: reporter_outcome is now poc_outcome, because the POC closes "
+                            "tickets. Rename it.")
+            continue
         case = {"number": index, "reporter": reporter, "reporter_id": "reporter_" + (slug(reporter) or "guest"),
                 "message": item["message"].strip(), "request_id": f"input-issue-{index}",
-                "reporter_outcome": item.get("reporter_outcome", "confirm")}
-        if case["reporter_outcome"] not in REPORTER_OUTCOMES:
-            problems.append(f"Issue #{index}: reporter_outcome must be one of {', '.join(REPORTER_OUTCOMES)}.")
+                "poc_outcome": item.get("poc_outcome", "confirm")}
+        if case["poc_outcome"] not in POC_OUTCOMES:
+            problems.append(f"Issue #{index}: poc_outcome must be one of {', '.join(POC_OUTCOMES)}.")
             continue
         if item.get("department"):
             department_id = by_name.get(str(item["department"]).strip().casefold())
@@ -165,6 +189,8 @@ def validate(raw: dict) -> dict:
         "event": {"event_id": slug(event["name"]) or "event", "name": event["name"].strip(),
                   "objective": event["objective"].strip(),
                   "organizer": (event.get("organizer") or "Organizer").strip(),
+                  "poc": poc.strip() if poc else None,
+                  "poc_id": "poc_" + slug(poc) if poc else None,
                   "locations": locations, "location_aliases": dict(aliases)},
         "departments": departments, "crew": crew, "crew_behaviour": behaviour, "issues": issues,
         "timing": {"offer_timeout_seconds": max(1, int(offer_minutes * 60)),

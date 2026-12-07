@@ -17,9 +17,12 @@ from pathlib import Path
 
 from .settings import demo_mode
 from .presets import WEDDING_DEMO
-from .store import ORGANIZER, StoreError
+from .store import ORGANIZER, StoreError, normalise_priority
 
 EVENT = WEDDING_DEMO["event_id"]
+STATUS_LABELS = {"forming_crew": "Forming crew", "in_progress": "In progress",
+                 "awaiting_poc": "Awaiting POC check", "closed": "Closed", "blocked": "Blocked"}
+ROLE_LABELS = {"crew_head": "crew head", "crew_member": "crew member"}
 
 
 def _norm(value: str) -> str:
@@ -50,6 +53,15 @@ def _join(items, last="and"):
     if len(items) == 2:
         return f"{items[0]} {last} {items[1]}"
     return ", ".join(items[:-1]) + f", {last} " + items[-1]
+
+
+def _valid_category(value, profile) -> bool:
+    """One known department id, or a list of two or more distinct ones."""
+    known = {department["department_id"] for department in profile["departments"]}
+    if isinstance(value, str):
+        return value in known
+    return (isinstance(value, list) and len(value) >= 2 and len(set(map(str, value))) == len(value)
+            and all(isinstance(item, str) and item in known for item in value))
 
 
 def descriptive_intent(text: str) -> dict | None:
@@ -175,8 +187,14 @@ def local_intent(text: str, profile=WEDDING_DEMO) -> dict:
         if re.search(r"(?<![a-z0-9])" + re.escape(term) + r"s?(?![a-z0-9])", spaced):
             location = name
             break
+    if any(term in low for term in ("sparks", "smoke", "fire", "gas leak")):
+        priority = "critical"
+    elif any(term in low for term in ("urgent", "ceremony starts", "asap")):
+        priority = "high"
+    else:
+        priority = "medium"
     return {"action": "report", "summary": value, "category": category,
-            "location": location, "priority": "urgent" if any(term in low for term in ("urgent", "ceremony starts", "sparks", "smoke")) else "normal"}
+            "location": location, "priority": priority}
 
 
 class ConversationService:
@@ -241,7 +259,14 @@ class ConversationService:
                 "locations": profile["locations"], "demo_mode": demo_mode()}
 
     def _can_view(self, actor, issue):
-        return demo_mode() or actor in (ORGANIZER, issue["reporter_id"], issue["assigned_to"], issue["offered_to"])
+        """Officials, the reporter, the crew and anyone with an open offer on it."""
+        if demo_mode():
+            return True
+        profile = self.profile()
+        people = {ORGANIZER, profile["organizer_id"], profile["poc_id"], issue["reporter_id"]}
+        people.update(seat["staff_id"] for seat in issue["crew"])
+        people.update(offer["staff_id"] for offer in issue["offers"])
+        return actor in people
 
     @staticmethod
     def _review_items(state, actor):
@@ -320,7 +345,7 @@ class ConversationService:
                    if issue["status"] != "closed" and self._can_view(actor, issue)]
         issues = [{"issue_id": issue["issue_id"], "category": issue["category"],
                    "location": issue["location"], "status": issue["status"],
-                   "owner": issue["assigned_to_name"] or "Nobody has accepted yet"}
+                   "crew_head": issue["crew_head_name"] or "No crew head yet"}
                   for issue in visible[:20]]
         lines = [notice] if notice else []
         if demo_mode():
@@ -330,12 +355,16 @@ class ConversationService:
         else:
             lines.append(f"Open issues visible to this conversation: showing {len(issues)} of {len(visible)}.")
             lines.extend(f"{issue['issue_id']} · {self._label(issue['category'])} · {issue['location']} · "
-                         f"{issue['status'].replace('_', ' ')} · Owner: {issue['owner']}"
+                         f"{STATUS_LABELS.get(issue['status'], issue['status'])} · Crew head: {issue['crew_head']}"
                          for issue in issues)
         return {"text": "\n".join(lines), "issues": issues, "offers": []}
 
-    def _staff_actor(self, actor, issue, supplied=None):
-        expected = issue["offered_to"] or issue["assigned_to"]
+    def _staff_actor(self, actor, issue, action, supplied=None):
+        """The crew member acting. In demo mode a reporter may act for them, labelled as simulated."""
+        if action == "done":
+            expected = issue["crew_head_id"]
+        else:
+            expected = issue["offers"][0]["staff_id"] if issue["offers"] else None
         if actor.startswith("staff_"):
             if supplied and supplied != actor:
                 raise StoreError("wrong_actor", "You cannot act for another crew member.")
@@ -346,66 +375,78 @@ class ConversationService:
 
     @staticmethod
     def _offer(issue):
-        if issue["offered_to"] and issue["status"] in {"offered", "blocked"}:
-            staff = issue["offered_to"]
-            return [{"offer_id": f"{issue['issue_id']}:{issue['version']}:{staff}",
-                     "issue_id": issue["issue_id"], "staff_id": staff,
-                     "category": issue["category"], "summary": issue["summary"],
-                     "location": issue["location"], "version": issue["version"],
-                     "vendor_group": issue["category"]}]
-        return []
+        """One card per open offer: each person answers their own role."""
+        return [{"offer_id": f"{issue['issue_id']}:{offer['offer_id']}",
+                 "issue_id": issue["issue_id"], "staff_id": offer["staff_id"], "role": offer["role"],
+                 "category": issue["category"], "summary": issue["summary"],
+                 "location": issue["location"], "accept_by": offer["expires_at"]}
+                for offer in issue["offers"]]
 
     def _render(self, issue, notice="", simulated=False):
         status = issue["status"]
-        owner = issue["assigned_to_name"] or "Nobody has accepted yet"
+        label = STATUS_LABELS.get(status, status)
+        head = issue["crew_head_name"] or "not yet accepted"
         lines = [notice] if notice else []
         if demo_mode():
             lines.append(self._demo_line())
         if simulated:
             lines.append("Simulated staff action recorded; no real worker was contacted by this action.")
         lines.extend([f"{issue['issue_id']} · {self._label(issue['category'])} · {issue['location']}",
-                      issue["summary"], f"Status: {status.replace('_', ' ')}", f"Accountable owner: {owner}"])
-        if issue["offered_to_name"]:
-            lines.append(f"Offer sent to {issue['offered_to_name']}; acceptance is still pending.")
+                      issue["summary"], f"Status: {label}"])
+        if issue["is_parent"]:
+            lines.append("One ticket per department: " + ", ".join(
+                f"{child['issue_id']} ({self._label(child['category'])}, {STATUS_LABELS.get(child['status'], child['status'])})"
+                for child in issue["dependencies"]) + ". This ticket closes when all of them are closed.")
+        else:
+            lines.append(f"Crew head: {head}")
+            members = [seat["name"] for seat in issue["crew"] if seat["role"] == "crew_member"]
+            lines.append(f"Crew members: {len(members)} of {issue['crew_size_target']} joined"
+                         + (f" ({', '.join(members)})" if members else ""))
+            for role in ("crew_head", "crew_member"):
+                waiting = [offer["staff_name"] for offer in issue["offers"] if offer["role"] == role]
+                if waiting:
+                    lines.append(f"Waiting for {_join(waiting)} to answer the {ROLE_LABELS[role]} offer.")
         if issue["escalated"]:
-            if issue["escalation_reason"] == "no_available_staff":
-                lines.append(f"No eligible configured {self._label(issue['category'])} crew is currently available. "
-                             "This issue is escalated for organizer attention; nobody has accepted the job yet. "
-                             "An organizer needs to review crew availability and arrange coverage. "
-                             "No crew dispatch or completed work is confirmed.")
+            if issue["escalation_reason"] == "no_crew_head":
+                lines.append(f"No {self._label(issue['category'])} crew head has accepted. This ticket is escalated "
+                             "to the POC, who needs to arrange a crew head. Work has not started.")
             elif issue["escalation_reason"] == "resolution_follow_up_overdue":
-                lines.append("Organizer attention required: the configured resolution follow-up deadline has passed. "
-                             "The assigned crew member remains responsible; completion is not confirmed.")
+                lines.append("POC attention required: the follow-up deadline has passed. "
+                             "The crew head remains responsible; the work is not marked resolved.")
             elif issue["escalation_reason"] == "organizer_review_requested":
-                lines.append("Organizer review has been requested for this issue. Crew ownership and deadlines remain unchanged; this record does not notify a human.")
+                lines.append("Organizer review has been requested for this issue. The crew and deadlines remain unchanged; this record does not notify a human.")
             else:
-                lines.append("Organizer attention required: this issue has a recorded escalation.")
-        if issue["blocked_by"]:
+                lines.append("Attention required: this issue has a recorded escalation.")
+        if issue["blocked_by"] and not issue["is_parent"]:
             lines.append("Waiting for linked issue(s): " + ", ".join(issue["blocked_by"]))
-        if status == "awaiting_confirmation":
-            lines.append("The crew reports completion. The original reporter or organizer must confirm whether the problem is resolved.")
+        if status == "awaiting_poc":
+            lines.append("The crew head has marked it resolved. The POC must check it, then close it or reopen it.")
         if status == "closed":
-            lines.append("Resolution was confirmed. The full activity history is preserved.")
+            lines.append("The POC closed it after checking the work. The full activity history is preserved.")
         ctas = []
         base = {"issue_id": issue["issue_id"], "version": issue["version"]}
-        if demo_mode() and issue["offered_to"]:
-            for action in ("accept", "decline"):
-                ctas.append({"label": "Demo: " + action.title(), "selection": {**base, "action": action, "staff_id": issue["offered_to"]}, "primary": action == "accept"})
-        if demo_mode() and status in {"accepted", "in_progress"}:
-            action = "start" if status == "accepted" else "done"
-            ctas.append({"label": "Demo: " + ("Start work" if action == "start" else "Report completed"),
-                         "selection": {**base, "action": action, "staff_id": issue["assigned_to"], "note": "Synthetic crew reports the work complete."}, "primary": True})
-        if status == "awaiting_confirmation":
-            ctas.extend([{"label": "Yes, resolved", "selection": {**base, "action": "confirm"}, "primary": True},
-                         {"label": "Still a problem", "selection": {**base, "action": "reopen", "note": "The reporter says the issue remains unresolved."}}])
-        if status not in {"closed", "awaiting_confirmation"}:
+        if demo_mode():
+            for offer in issue["offers"]:
+                for action in ("accept", "decline"):
+                    ctas.append({"label": f"Demo: {offer['staff_name']} {'accepts' if action == 'accept' else 'declines'} "
+                                          f"({ROLE_LABELS[offer['role']]})",
+                                 "selection": {"issue_id": issue["issue_id"], "action": action, "staff_id": offer["staff_id"]},
+                                 "primary": action == "accept"})
+            if status == "in_progress" and issue["crew_head_id"]:
+                ctas.append({"label": "Demo: Crew head marks it resolved",
+                             "selection": {**base, "action": "done", "staff_id": issue["crew_head_id"],
+                                           "note": "Synthetic crew head reports the work resolved."}, "primary": True})
+        if status == "awaiting_poc":
+            ctas.extend([{"label": "POC: Close", "selection": {**base, "action": "confirm"}, "primary": True},
+                         {"label": "POC: Reopen", "selection": {**base, "action": "reopen", "note": "The POC found the problem is still there."}}])
+        if status not in {"closed", "awaiting_poc"}:
             ctas.append({"label": "Request organizer review", "selection": {**base, "action": "escalate",
                          "note": "The reporter requests organizer review of this unresolved issue."}})
         ctas.append({"label": "Refresh status", "selection": {"action": "status", "issue_id": issue["issue_id"]}})
         return {"text": "\n".join(lines), "issue": issue, "offers": self._offer(issue),
                 "card": {"kind": "detail", "payload": {"title": "EventRelay · " + issue["issue_id"],
                     "summary_rows": [{"label": "Issue", "value": issue["summary"]}, {"label": "Location", "value": issue["location"]},
-                                     {"label": "Status", "value": status.replace("_", " ")}, {"label": "Accepted by", "value": owner},
+                                     {"label": "Status", "value": label}, {"label": "Crew head", "value": head},
                                      {"label": "Event", "value": self.profile()["name"]}], "ctas": ctas}}}
 
     def _clarify(self, actor, state, pending):
@@ -415,7 +456,7 @@ class ConversationService:
         questions = []
         profile = self.profile()
         departments = profile["departments"]
-        if pending.get("category") not in {d["department_id"] for d in departments}:
+        if not _valid_category(pending.get("category"), profile):
             questions.append("What kind of issue is it: " + _join(
                 (f"{d['handles']} ({d['name']})" if d["handles"] else d["name"]) for d in departments) + "?")
             fields.append({"name": "category", "kind": "select", "label": "Issue type", "required": True,
@@ -438,7 +479,7 @@ class ConversationService:
             return {"text": "The caller identity is missing.", "offers": []}
         summary = text.strip()[:1000] if isinstance(text, str) else "Event issue"
         pending = {"summary": summary or "Event issue", "category": "unknown",
-                   "location": None, "priority": "normal",
+                   "location": None, "priority": "medium",
                    "request_id": request_id or "guided_" + secrets.token_hex(12)}
         response = self._clarify(actor, self._state(actor), pending)
         response["text"] = ("AI language service unavailable. Choose the category and location to continue in manual guided mode. "
@@ -488,17 +529,17 @@ class ConversationService:
                 if intent.get("help_topic") == "issue_reference":
                     return {"text": "An issue reference must be ER- followed by exactly eight hexadecimal characters (0–9 and A–F). Copy the exact reference from your issue card, then send status followed by that reference. No issue was created or changed.", "offers": []}
                 if intent.get("help_topic") == "confirmation":
-                    return {"text": "First send status followed by the exact ER-XXXXXXXX reference from your issue card. Wait until the crew has reported completion and the state is awaiting confirmation. Then the original reporter, in the same conversation, can select Yes, resolved or send confirm followed by the issue reference. A configured organizer can also confirm. If the fix did not work, select Still a problem or send reopen followed by the reference. This question has not closed an issue.", "offers": []}
+                    return {"text": "First send status followed by the exact ER-XXXXXXXX reference from your issue card. Wait until the crew head has marked it resolved and the status is Awaiting POC check. Then the POC, or the organizer, checks the work and selects Close or sends confirm followed by the issue reference. If the fix did not work, the POC selects Reopen or sends reopen followed by the reference. This question has not closed an issue.", "offers": []}
                 if intent.get("help_topic") in {"escalation", "escalation_instructions"}:
                     return self._open_overview(actor, "To request organizer review for a known issue, send escalate followed by its exact ER-XXXXXXXX reference. Without an issue reference, an explicit escalation request records an unlinked review request. This instructional question has not created a request or changed an incident.")
                 return {"text": "EventRelay coordinates event-day issues for " + _join(
                     (f"{d['handles']} ({d['name']})" if d["handles"] else d["name"]) for d in profile["departments"]) +
-                    ". Supported locations: " + _join(profile["locations"]) + ". Describe the problem and location to report it. Track it with status; crew use accept/decline, start, and done. Only the original reporter or organizer can confirm resolution or reject the reported fix with reopen. Demo staff actions are labelled as simulated.", "offers": []}
+                    ". Supported locations: " + _join(profile["locations"]) + ". Describe the problem and location to report it. Track it with status. Each ticket gets a crew head and crew members, who answer their offers with accept or decline; work starts when the crew head accepts, and the crew head sends done when it is fixed. Only the POC or organizer can close a ticket after checking it, or reopen it. Demo staff actions are labelled as simulated.", "offers": []}
             if action == "roster":
                 if not demo_mode() and actor != ORGANIZER:
                     raise StoreError("wrong_actor", "The full staff roster is available to the organizer only.")
                 roster = self.store.roster(self.event_id)
-                return {"text": "\n".join(f"{person['name']} · {self._label(person['category'])} · {person['role']} · {'busy' if person['busy'] else 'available' if person['available'] else 'unavailable'}" for person in roster), "roster": roster, "offers": []}
+                return {"text": "\n".join(f"{person['name']} · {person['department']} · {person['role']} · {'busy' if person['busy'] else 'available' if person['available'] else 'unavailable'}" for person in roster), "roster": roster, "offers": []}
             if action == "tick":
                 if not demo_mode() and actor != ORGANIZER:
                     raise StoreError("wrong_actor", "Only the organizer can request an event-wide follow-up sweep.")
@@ -511,6 +552,10 @@ class ConversationService:
                     raise StoreError("stale_clarification", "That clarification form is no longer current. Describe the issue again.")
                 if "location" in pending:
                     pending["location"] = _canonical_location(pending["location"], profile)
+                several = intent.get("categories")
+                if (isinstance(several, list) and len(several) >= 2
+                        and all(isinstance(item, str) for item in several)):
+                    intent["category"] = list(dict.fromkeys(several))
                 for name in ("summary", "category", "location", "priority"):
                     value = intent.get(name)
                     if value is not None and value != "" and value != "unknown":
@@ -519,18 +564,17 @@ class ConversationService:
                         else:
                             pending[name] = value
                 pending.setdefault("summary", text.strip())
-                pending.setdefault("priority", "normal")
+                pending.setdefault("priority", "medium")
                 pending.setdefault("request_id", request_id or "report_" + secrets.token_hex(12))
-                if (pending.get("category") not in {d["department_id"] for d in profile["departments"]}
+                if (not _valid_category(pending.get("category"), profile)
                         or pending.get("location") not in profile["locations"]):
                     return self._clarify(actor, state, pending)
-                if pending.get("priority") not in {"normal", "urgent"}:
-                    raise StoreError("invalid_priority", "Choose normal or urgent priority.")
+                pending["priority"] = normalise_priority(pending.get("priority"))
                 issue = self.store.report(self.event_id, actor, pending["summary"], pending["category"], pending["location"], pending["priority"], pending["request_id"])
                 state.pop("pending", None)
                 state["last_issue"] = issue["issue_id"]
                 self._save(actor, state)
-                return self._render(issue, "Issue recorded and routing checked against the event's responsibility roster.")
+                return self._render(issue, "Issue recorded. Crew offers went out to the department's roster.")
             issue_id = intent.get("issue_id") or state.get("last_issue")
             if not isinstance(issue_id, str) or not re.fullmatch(r"ER-[0-9A-F]{8}", issue_id):
                 return {"text": "Which issue? Include its ER-XXXXXXXX reference.", "offers": []}
@@ -545,18 +589,19 @@ class ConversationService:
                 response = self._render(issue, "Organizer review request recorded. No crew was reassigned or marked complete, and no human notification is claimed.")
                 response["offers"] = []
                 return response
-            closed_retry = action == "confirm" and issue["status"] == "closed"
-            if version is not None and not closed_retry and (type(version) is not int or issue["version"] != version):
+            # A crew member's own open offer guards accept/decline, not the ticket version.
+            unversioned = action in {"accept", "decline"} or (action == "confirm" and issue["status"] == "closed")
+            if version is not None and not unversioned and (type(version) is not int or issue["version"] != version):
                 raise StoreError("stale_version", "The issue changed. Refresh its status before acting.")
             state["last_issue"] = issue_id
             self._save(actor, state)
             simulated = False
-            if action in {"accept", "decline", "start", "done"}:
-                staff, simulated = self._staff_actor(actor, issue, intent.get("staff_id"))
+            if action == "start":
+                raise StoreError("unsupported_action", "Work starts as soon as the crew head accepts; there is no separate start step.")
+            if action in {"accept", "decline", "done"}:
+                staff, simulated = self._staff_actor(actor, issue, action, intent.get("staff_id"))
                 if action in {"accept", "decline"}:
-                    issue = self.store.acknowledge(issue_id, staff, action, expected_version=version)
-                elif action == "start":
-                    issue = self.store.start(issue_id, staff, expected_version=version)
+                    issue = self.store.acknowledge(issue_id, staff, action)
                 else:
                     issue = self.store.complete(issue_id, staff, intent.get("note") or "Crew reports the work complete.", expected_version=version)
             elif action in {"confirm", "reopen"}:
@@ -585,14 +630,14 @@ class ConversationService:
                     pass
             return response
 
-    def staff_response(self, issue_id, staff_id, decision, version):
+    def staff_response(self, issue_id, staff_id, decision):
         try:
-            issue = self.store.acknowledge(issue_id, staff_id, decision, expected_version=version)
-            return self._render(issue, "Vendor decision recorded: " + decision + ".", simulated=demo_mode())
+            issue = self.store.acknowledge(issue_id, staff_id, decision)
+            return self._render(issue, "Crew decision recorded: " + decision + ".", simulated=demo_mode())
         except StoreError as exc:
             try:
                 issue = self.store.issue(issue_id)
-                response = self._render(issue, "Vendor response could not be applied: " + str(exc))
+                response = self._render(issue, "Crew response could not be applied: " + str(exc))
                 response["code"] = exc.code
                 return response
             except StoreError:
