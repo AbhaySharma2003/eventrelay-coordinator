@@ -3,3 +3,7 @@ langgraph==1.2.24
 # Client library only: talks to Gemini and Groq through their free-tier,
 # OpenAI-compatible endpoints. No paid OpenAI model is used.
 openai==3.61.0
+# Postgres driver for Supabase (free, open source). The connection string is
+# EVENTRELAY_DATABASE_URL in .env.
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3

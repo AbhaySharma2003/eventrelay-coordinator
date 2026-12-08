@@ -2,8 +2,6 @@
 
 import json
 import os
-from pathlib import Path
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -12,7 +10,8 @@ from eventrelay import graph as graph_module
 from eventrelay.graph import build_conversation_graph, build_lifecycle_graph, run_issue
 from eventrelay.llm import LLMError
 from eventrelay.router import ConversationService
-from eventrelay.store import EventStore
+
+from tests.pg import fresh_store
 
 
 class Clock:
@@ -28,18 +27,15 @@ class Clock:
 
 class GraphTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP"))
-        root = Path(self.temp.name)
         self.clock = Clock()
-        self.store = EventStore(root / "events.db", now=self.clock.now, offer_timeout_seconds=60)
+        self.store = fresh_store(self.clock.now, offer_timeout_seconds=60)
         self.store.seed_demo()
-        self.service = ConversationService(root / "conversations.db", self.store)
+        self.service = ConversationService(self.store)
         self.env = patch.dict(os.environ, {"EVENTRELAY_DEMO_MODE": "1", "GEMINI_API_KEY": "", "GROQ_API_KEY": ""})
         self.env.start()
 
     def tearDown(self):
         self.env.stop()
-        self.temp.cleanup()
 
     def lifecycle(self, behaviour=None):
         return build_lifecycle_graph(self.service, behaviour or {}, self.clock.advance, 60)

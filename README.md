@@ -14,6 +14,8 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python run.py
 ```
 
+EventRelay stores everything in Supabase (Postgres). Copy `.env.example` to `.env` and set `EVENTRELAY_DATABASE_URL` to your project's **Session pooler** connection string (Supabase > Connect; port 5432). If the password contains `@`, `#`, `/`, `:`, `?` or `%`, URL-encode it (`@` becomes `%40`). Runs and tests use a throwaway copy of the schema and never touch real data.
+
 1. Describe your event in **[eventrelay_input.toml](eventrelay_input.toml)**: objective, locations, departments, crew members and test issues.
 2. Run `python run.py`.
 3. Open `output/run-report.md`.
@@ -34,6 +36,8 @@ If every provider fails, EventRelay shows a manual form instead of guessing.
 ```powershell
 .\.venv\Scripts\python -m unittest discover -s tests -v
 ```
+
+The store, router, graph and runner tests need `EVENTRELAY_DATABASE_URL`; without it they are skipped. Over the internet the full suite takes about a quarter of an hour.
 
 ## Project layout
 

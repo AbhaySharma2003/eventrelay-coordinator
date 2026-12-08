@@ -15,8 +15,8 @@ import argparse
 import os
 from pathlib import Path
 import sys
-import tempfile
 
+from .db import scratch_schema
 from .event_config import InputError, load_input
 from .graph import build_conversation_graph
 from .llm import configured_providers
@@ -25,17 +25,17 @@ from .settings import ROOT, load_environment
 from .store import EventStore
 
 
-def make_service(input_path: Path, work_dir: str) -> ConversationService:
-    """A fresh database per chat session, so edits to the input file always apply."""
+def make_service(input_path: Path, url: str, schema: str) -> ConversationService:
+    """A fresh schema per chat session, so edits to the input file always apply."""
     config = load_input(input_path)
     event = config["event"]
-    store = EventStore(Path(work_dir) / "event.db",
+    store = EventStore(url, schema=schema,
                        offer_timeout_seconds=config["timing"]["offer_timeout_seconds"],
                        resolution_timeout_seconds=config["timing"]["resolution_timeout_seconds"])
     store.configure_event(event["event_id"], event["name"], config["departments"], event["locations"],
                           config["crew"], objective=event["objective"], poc_id=event["poc_id"],
                           location_aliases=event["location_aliases"])
-    return ConversationService(Path(work_dir) / "conversations.db", store, event_id=event["event_id"])
+    return ConversationService(store, event_id=event["event_id"])
 
 
 def main():
@@ -47,14 +47,18 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
     load_environment()
     os.environ.setdefault("EVENTRELAY_DEMO_MODE", "1")
-    work = tempfile.TemporaryDirectory(prefix="eventrelay_chat_")
-    try:
-        service = make_service(Path(args.input), work.name)
-    except InputError as exc:
-        print("Fix the input file first:\n  - " + "\n  - ".join(exc.problems))
-        return
+    # A throwaway copy of the schema for this chat; dropped when you exit.
+    with scratch_schema("er_chat") as (url, schema):
+        try:
+            service = make_service(Path(args.input), url, schema)
+        except InputError as exc:
+            print("Fix the input file first:" + "".join("\n  - " + problem for problem in exc.problems))
+            return
+        chat(service, args.actor)
+
+
+def chat(service, actor):
     turn = build_conversation_graph(service)
-    actor = args.actor
     providers = [p["name"] for p in configured_providers()]
     print(f"EventRelay — {service.profile()['name']}")
     print("Language understanding: " + (" → ".join(providers) if providers else "keyword rules (no LLM key set)"))

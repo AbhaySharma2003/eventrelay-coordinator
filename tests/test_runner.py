@@ -10,6 +10,8 @@ from unittest.mock import patch
 from eventrelay.event_config import InputError, validate
 from eventrelay.runner import run
 
+from tests.pg import test_database
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -90,6 +92,7 @@ class InputValidationTests(unittest.TestCase):
 
 class RunTests(unittest.TestCase):
     def test_full_example_runs_end_to_end(self):
+        test_database()   # skips the test when no database is configured
         with tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP")) as out, \
                 patch.dict(os.environ, {"GEMINI_API_KEY": "", "GROQ_API_KEY": ""}), \
                 patch("eventrelay.runner.load_environment"):

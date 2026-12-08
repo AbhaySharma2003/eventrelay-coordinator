@@ -1,19 +1,17 @@
 """Per-ticket crew formation, crew-head resolution and POC closure (store.py)."""
 
-import os
-from pathlib import Path
-import sqlite3
-import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from eventrelay.store import EventStore, StoreError
+from eventrelay.store import StoreError
+
+from tests.pg import fresh_store, store_again
 
 
 class Clock:
     def __init__(self):
-        self.value = 1000.0
+        self.value = 1_796_000_000.0   # 2026-11-30; dashboards' calendar covers 2024 to 2035
 
     def __call__(self):
         return self.value
@@ -48,15 +46,10 @@ def events(issue):
 
 class EventStoreTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP"))
-        self.path = Path(self.temp.name) / "events.sqlite"
         self.clock = Clock()
-        self.store = EventStore(self.path, self.clock)
+        self.store = fresh_store(self.clock)
         self.store.configure_event(**PLANT)
         self.sequence = 0
-
-    def tearDown(self):
-        self.temp.cleanup()
 
     def report(self, category="maintenance", **changes):
         self.sequence += 1
@@ -78,6 +71,46 @@ class EventStoreTests(unittest.TestCase):
         with self.assertRaises(StoreError) as caught:
             operation()
         self.assertEqual(code, caught.exception.code)
+
+    # ---- Postgres-only records ------------------------------------------
+    def notifications(self):
+        with self.store._tx(write=False) as conn:
+            return [(row["code"], row["type"]) for row in conn.execute("""SELECT m.code, n.type
+                FROM notification n JOIN dim_member m ON m.id = n.member_id ORDER BY n.id""")]
+
+    def test_offers_role_changes_and_escalations_are_recorded_as_notifications(self):
+        issue = self.started()
+        self.store.complete(issue["issue_id"], "staff_ravi", "Bearing replaced, pump running")
+        self.assertEqual([("staff_ravi", "crew_offer"), ("staff_deepak", "crew_offer"),
+                          ("staff_anil", "crew_offer"), ("staff_ravi", "role_confirmed"),
+                          (POC, "ticket_update")], self.notifications())
+        self.report(category="safety", location="Tank farm", summary="Gas smell near tank 4")
+        self.report(category="safety", location="Tank farm", summary="Second gas alarm")
+        self.assertEqual((POC, "escalation"), self.notifications()[-1])
+
+    def test_open_only_lists_skip_closed_tickets_and_the_roster_shows_who_is_busy(self):
+        closed = self.resolved()
+        self.store.confirm(closed["issue_id"], POC, True)
+        open_issue = self.report(summary="Pump P-102 is leaking")
+        self.assertEqual(2, len(self.store.list_issues("plant")))
+        self.assertEqual([open_issue["issue_id"]],
+                         [issue["issue_id"] for issue in self.store.list_issues("plant", open_only=True)])
+        busy = {person["staff_id"]: person["busy_issue_id"] for person in self.store.roster("plant")}
+        self.assertEqual(open_issue["issue_id"], busy["staff_ravi"])
+        self.assertIsNone(busy["staff_kiran"])
+
+    def test_a_store_on_a_schema_without_the_tables_is_refused(self):
+        from eventrelay import db
+        from tests.pg import test_database
+        url, _ = test_database()
+        schema = "er_test_empty_" + str(self.sequence)
+        import psycopg
+        from psycopg import sql
+        with psycopg.connect(url, autocommit=True, prepare_threshold=None) as conn:
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        self.addCleanup(db.drop_schema, url, schema)
+        from eventrelay.store import EventStore
+        self.assertDenied("schema_missing", lambda: EventStore(url, schema=schema))
 
     # ---- crew formation ------------------------------------------------
     def test_new_ticket_offers_the_head_and_members_in_parallel(self):
@@ -377,7 +410,7 @@ class EventStoreTests(unittest.TestCase):
         second = self.report(idempotency_key="duplicate-key")
         self.assertEqual(first["issue_id"], second["issue_id"])
         self.assertDenied("idempotency_conflict", lambda: self.report(idempotency_key="duplicate-key", summary="Different"))
-        reopened = EventStore(self.path, self.clock)
+        reopened = store_again(self.clock)
         self.assertEqual([first["issue_id"]], [issue["issue_id"] for issue in reopened.list_issues("plant")])
 
     def test_invalid_reports_and_priorities_are_explicit(self):
@@ -416,7 +449,7 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(self.clock.value + 5, started["follow_up_at"])
 
     def test_configuration_defaults_the_lead_and_the_poc(self):
-        store = EventStore(Path(self.temp.name) / "demo.sqlite", self.clock)
+        store = store_again(self.clock)
         store.seed_demo()
         leads = {row["name"]: row["can_lead"] for row in store.roster("wedding-demo") if row["department"] == "Audio"}
         self.assertEqual({"Ravi": True, "Sara": False}, leads)
@@ -426,13 +459,6 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(3, profile["departments"][0]["crew_size"])
         self.assertDenied("invalid_request", lambda: store.configure_event(
             "bad", "Bad", [{"name": "AV", "crew_size": -1}], ["Hall"], []))
-
-    def test_a_database_from_the_old_one_person_flow_is_refused(self):
-        old = Path(self.temp.name) / "old.sqlite"
-        with sqlite3.connect(old) as conn:
-            conn.execute("CREATE TABLE issues (issue_id TEXT PRIMARY KEY)")
-        conn.close()
-        self.assertDenied("old_database", lambda: EventStore(old, self.clock))
 
 
 if __name__ == "__main__":

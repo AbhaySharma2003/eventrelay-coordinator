@@ -176,12 +176,13 @@ Metrics:
 
 - **Step 3 (2026-12-04):** `supabase/seed.sql` loads Acme Chemicals (C001) from the sample workbook: 12 tickets, offers 2001-2045, crew, reviews, events and notifications, plus C002-C005 profiles and workforce. `scripts/compare_workbook.py` diffs the views against the workbook in SQL: 0 unexpected differences across 1058 cells (15 known: per-person work hours and open-ticket SLA labels).
 - **Step 4a (2026-12-07):** the app now forms a crew per ticket on SQLite, with tables shaped like `fact_crew_offer` and `fact_crew_assignment`, the same statuses and four priorities. The crew head marks it resolved and the POC closes it. No database change on Supabase.
+- **Step 4b (2026-12-07):** `store.py` now runs on Supabase. Migration `20261207043607_app_store_columns` adds what the app needs: `dim_site.objective`, `is_synthetic`, `organizer_member_id`, `poc_member_id`; `fact_ticket.is_parent`, `resume_status`, `follow_up_due_at` (a parent has no crew; a resume status only while blocked); and one offer per person per ticket. SQLite is gone.
 
 ## Next steps
 1. ~~Answer the open questions.~~ Done.
 2. ~~Write the Supabase migration.~~ Done (v5 star schema, 35 of 35 checks pass).
 3. ~~Step 2: the founder, client and crew views (plus the department and worker summaries) and the RLS read policies.~~ Done (80 of 80 access checks pass).
 4. ~~Step 3: seed the Acme Chemicals demo client from the sample workbook.~~ Done (views match the workbook).
-5. Step 4: crew formation in `store.py` (**4a done 2026-12-07**, on SQLite), then switch it to Supabase (4b).
+5. Step 4: crew formation in `store.py` (**4a and 4b done 2026-12-07**; the app now runs on Supabase).
 6. FastAPI service and timers (offer timeouts, SLA checks).
 7. Web UI and dashboards come LAST.

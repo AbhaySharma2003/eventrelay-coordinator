@@ -1,13 +1,12 @@
 """Integration checks for chat ownership, clarification and state-changing actions."""
 
 import os
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
 from eventrelay.router import ConversationService, local_intent
-from eventrelay.store import EventStore
+
+from tests.pg import fresh_store
 
 
 def head_offer(issue):
@@ -16,17 +15,14 @@ def head_offer(issue):
 
 class RouterTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP"))
-        root = Path(self.temp.name)
-        self.store = EventStore(root / "events.db")
+        self.store = fresh_store()
         self.store.seed_demo()
-        self.service = ConversationService(root / "conversations.db", self.store)
+        self.service = ConversationService(self.store)
         self.environment = patch.dict(os.environ, {"EVENTRELAY_DEMO_MODE": "0"})
         self.environment.start()
 
     def tearDown(self):
         self.environment.stop()
-        self.temp.cleanup()
 
     def report(self, actor="reporter_alice", request_id="report-1", **changes):
         intent = {"action": "report", "summary": "The microphone is silent at the Stage.",
@@ -575,7 +571,7 @@ class RouterTests(unittest.TestCase):
 
     def test_context_and_pending_clarification_survive_service_restart(self):
         self.service.handle("reporter_alice", "Water issue in the Dining Hall.", request_id="persist-water")
-        resumed = ConversationService(self.service.path, self.store)
+        resumed = ConversationService(self.store)
         issue = resumed.handle("reporter_alice", '{"action":"report","category":"drinking_water"}')["issue"]
         self.assertEqual("Water issue in the Dining Hall.", issue["summary"])
         self.assertEqual("Dining Hall", issue["location"])
@@ -587,22 +583,19 @@ class CustomEventRouterTests(unittest.TestCase):
     """A configured event drives routing, wording and validation."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP"))
-        root = Path(self.temp.name)
-        self.store = EventStore(root / "events.db")
+        self.store = fresh_store()
         self.store.configure_event(
             "conf-1", "Tech conference", objective="Keep sessions running",
             departments=[{"name": "AV Team", "handles": "projectors and microphones", "keywords": ["projector", "mic"]},
                          {"name": "Catering", "handles": "coffee and snacks", "keywords": ["coffee", "snacks"]}],
             locations=["Hall A", "Lobby"],
             crew=[{"name": "Asha", "department_id": "av_team"}, {"name": "Dev", "department_id": "catering"}])
-        self.service = ConversationService(root / "conversations.db", self.store, event_id="conf-1")
+        self.service = ConversationService(self.store, event_id="conf-1")
         self.environment = patch.dict(os.environ, {"EVENTRELAY_DEMO_MODE": "0"})
         self.environment.start()
 
     def tearDown(self):
         self.environment.stop()
-        self.temp.cleanup()
 
     def test_keywords_and_locations_come_from_the_event(self):
         response = self.service.handle("reporter_x", "The projector is dead in hall a", request_id="p1")

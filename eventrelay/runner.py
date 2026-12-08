@@ -12,9 +12,9 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import tempfile
 import time
 
+from .db import scratch_schema
 from .event_config import load_input
 from .graph import build_lifecycle_graph, run_issue
 from .llm import configured_providers
@@ -64,14 +64,15 @@ def _run(config, input_path, output_dir) -> dict:
     timing = config["timing"]
     providers = [p["name"] for p in configured_providers()]
 
-    with tempfile.TemporaryDirectory(prefix="eventrelay_run_") as work:
-        store = EventStore(Path(work) / "event.db", now=clock.now,
+    # A throwaway copy of the schema: simulations never touch real tickets.
+    with scratch_schema("er_run") as (url, schema):
+        store = EventStore(url, now=clock.now, schema=schema,
                            offer_timeout_seconds=timing["offer_timeout_seconds"],
                            resolution_timeout_seconds=timing["resolution_timeout_seconds"])
         store.configure_event(event["event_id"], event["name"], config["departments"], event["locations"],
                               config["crew"], objective=event["objective"], poc_id=event["poc_id"],
                               location_aliases=event["location_aliases"])
-        service = ConversationService(Path(work) / "conversations.db", store, event_id=event["event_id"])
+        service = ConversationService(store, event_id=event["event_id"])
         graph = build_lifecycle_graph(service, config["crew_behaviour"], clock.advance,
                                       timing["offer_timeout_seconds"],
                                       poc_name="POC " + (event["poc"] or event["organizer"]))

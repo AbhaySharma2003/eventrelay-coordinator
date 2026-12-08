@@ -11,9 +11,6 @@ import hashlib
 import json
 import re
 import secrets
-import sqlite3
-from contextlib import contextmanager
-from pathlib import Path
 
 from .settings import demo_mode
 from .presets import WEDDING_DEMO
@@ -198,35 +195,17 @@ def local_intent(text: str, profile=WEDDING_DEMO) -> dict:
 
 
 class ConversationService:
-    def __init__(self, state_path, store, event_id=EVENT):
-        self.path = str(state_path)
+    """Chat state lives in the store's database (conversation_state), per event."""
+
+    def __init__(self, store, event_id=EVENT):
         self.store = store
         self.event_id = event_id
-        Path(state_path).parent.mkdir(parents=True, exist_ok=True)
-        with self._db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS conversations(actor TEXT PRIMARY KEY,state TEXT NOT NULL)")
-
-    @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=15)
-        db.row_factory = sqlite3.Row
-        try:
-            yield db
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def _state(self, actor):
-        with self._db() as db:
-            row = db.execute("SELECT state FROM conversations WHERE actor=?", (actor,)).fetchone()
-        return json.loads(row["state"]) if row else {}
+        return self.store.conversation_state(self.event_id, actor)
 
     def _save(self, actor, state):
-        with self._db() as db:
-            db.execute("INSERT INTO conversations VALUES(?,?) ON CONFLICT(actor) DO UPDATE SET state=excluded.state", (actor, json.dumps(state)))
+        self.store.save_conversation_state(self.event_id, actor, state)
 
     def profile(self):
         return self.store.event_profile(self.event_id)
@@ -278,9 +257,8 @@ class ConversationService:
                 and item.get("status") == "queued"]
 
     def _all_review_items(self):
-        with self._db() as db:
-            rows = db.execute("SELECT actor,state FROM conversations ORDER BY actor").fetchall()
-        return [item for row in rows for item in self._review_items(json.loads(row["state"]), row["actor"])]
+        return [item for actor, state in self.store.conversation_states(self.event_id)
+                for item in self._review_items(state, actor)]
 
     @staticmethod
     def _review_listing(items, title):
@@ -341,8 +319,8 @@ class ConversationService:
         return {"text": "\n".join(lines), "review_request": dict(item), "offers": []}
 
     def _open_overview(self, actor, notice=""):
-        visible = [issue for issue in self.store.list_issues(self.event_id)
-                   if issue["status"] != "closed" and self._can_view(actor, issue)]
+        visible = [issue for issue in self.store.list_issues(self.event_id, open_only=True)
+                   if self._can_view(actor, issue)]
         issues = [{"issue_id": issue["issue_id"], "category": issue["category"],
                    "location": issue["location"], "status": issue["status"],
                    "crew_head": issue["crew_head_name"] or "No crew head yet"}
@@ -645,4 +623,5 @@ class ConversationService:
 
     def pending_offers(self):
         """Coordinator-only transport sweep catches offers created by any timer."""
-        return [offer for issue in self.store.list_issues(self.event_id) for offer in self._offer(issue)]
+        return [offer for issue in self.store.list_issues(self.event_id, open_only=True)
+                for offer in self._offer(issue)]

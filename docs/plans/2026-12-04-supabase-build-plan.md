@@ -2,7 +2,7 @@
 title: Supabase build plan (migration, views, seed, store.py)
 type: plan
 date: 2026-12-04
-status: in progress - steps 1 (star schema v5), 2 (views + RLS) and 3 (seed) done on 2026-12-04; step 4a (crew formation on SQLite) done on 2026-12-07; step 4b next
+status: in progress - steps 1 (star schema v5), 2 (views + RLS) and 3 (seed) done on 2026-12-04; step 4a (crew formation on SQLite) and step 4b (store on Postgres) done on 2026-12-07
 design: docs/plans/2026-12-03-supabase-database-design-plan.md
 sample: docs/plans/2026-12-03-pov-sample-exports.xlsx
 ---
@@ -95,6 +95,14 @@ Split into two commits, so the tests pass after each one:
 **4b. Storage swap to Postgres.** `store.py` talks to Postgres through `psycopg` (free), and the connection string comes from `EVENTRELAY_DATABASE_URL` in `.env`. Transactions use `select ... for update` plus the existing `version` column for optimistic locking. SQLite is removed.
 - Tests need a Postgres: on your machine, the URL in `.env`; in GitHub Actions, a free `postgres:17` service container. Each test run uses a throwaway schema.
 - **Check:** the full test suite and `python run.py` pass against Postgres.
+- **As built (done 2026-12-07):**
+  - `eventrelay/db.py` reads `EVENTRELAY_DATABASE_URL`, keeps one small `psycopg_pool` pool per schema (session pooler, no prepared statements, `search_path` set per connection, idle connections pinged before reuse because the pooler drops them), and builds throwaway schemas by running every file in `supabase/migrations/` with `public`/`private` renamed.
+  - `store.py` keeps its public methods and talks to the star schema directly (mapping in `docs/PRODUCT_FLOW.md` section 8). Instead of `select ... for update`, each change takes a per-client advisory lock (`pg_advisory_xact_lock`) for the whole transaction; reads run `REPEATABLE READ, READ ONLY`. The DB trigger sets `crew_head_member_id`; the app only writes assignments. Ticket snapshots batch their reads in one pipeline, and the event profile is cached per store.
+  - It now also sets `sla_due_at` (from `department_sla`, else `sla_minutes`), the ticket's POC, and writes `notification` rows. Chat memory moved to `conversation_state`; no SQLite remains.
+  - Migration `20261207043607_app_store_columns`: `dim_site` objective, synthetic flag, organizer and POC; `fact_ticket` parent flag, resume status, follow-up deadline (with two checks); one offer per person per ticket.
+  - `run.py`, the chat CLI and the tests each work in their own `er_*` scratch schema, dropped at the end. Tests skip when no URL is set.
+  - Code review fixes (2026-12-08): crew candidates, the roster and history writes each run as one set-based query instead of one query per person; the tick only visits tickets with an empty role; the overview and pending-offer lists skip closed tickets; only `er_*` schemas can be created or dropped, and the build stops if a migration still names `public`/`private`; the pool waits for its first connection and shows the real error on a bad URL. New tests cover notification rows, open-only lists, the busy roster, a missing schema and the scratch-schema guards (`tests/test_db.py`).
+  - Results: 123 tests pass against Supabase (about 13 minutes over the network, down from 26 before the review fixes); `python run.py` and `examples/full_wedding_example.toml` run end to end. The GitHub Actions `postgres:17` job is not set up yet.
 
 ## What I need from you
 1. **Approve or change the decisions table above.**

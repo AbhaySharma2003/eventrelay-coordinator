@@ -51,7 +51,7 @@ run.py / cli.py ─────► graph.py  (LangGraph: decides what happens ne
                               ▼
                          router.py  (conversation: interpret, clarify, authorize, build cards)
                               ▼
-                         store.py   (issue state machine + audit history, SQLite for now)
+                         store.py   (issue state machine + audit history, Postgres on Supabase)
 ```
 
 | File | Responsibility |
@@ -205,25 +205,30 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 
 ---
 
-## 8. Data (current: SQLite; planned: Supabase)
+## 8. Data (Supabase Postgres)
 
-`store.py` keeps these tables. Both `run.py` and the chat CLI start from a fresh temporary database each time, so edits to the input file always apply. Nothing is kept between runs yet. A database file made by the old one-person-per-issue flow is refused with a message to delete it.
+`store.py` keeps everything in Postgres on Supabase, through `psycopg`. The connection string is `EVENTRELAY_DATABASE_URL` in `.env` (the Supabase **Session pooler**, port 5432; a password with `@`, `#`, `/`, `:`, `?` or `%` must be URL-encoded, e.g. `@` → `%40`). Without it, `run.py`, the chat CLI and the database tests stop or skip with a message saying so.
 
-| Table | Holds | Supabase (step 4b) |
-|---|---|---|
-| `events` | name, objective, organizer, POC | `dim_client` |
-| `departments` | per event: id, name, what it handles, keywords, order, `crew_size`, `max_head_attempts` | `dim_department` |
-| `locations` | per event: name, aliases, order | `dim_location` |
-| `staff` | crew: department, rank (offer order), available, `can_lead` | `dim_member` |
-| `event_settings` | offer and follow-up deadlines | `dim_department` timeouts |
-| `issues` | the ticket: status, crew head, crew size target, milestones (`started_at`, `crew_formed_at`, `crew_resolved_at`, `closed_at`), `reopen_count`, deadlines, version, escalation, parent flag | `fact_ticket` |
-| `offers` | one row per role offered to one person: role, status (pending / accepted / rejected / expired / withdrawn), deadline | `fact_crew_offer` |
-| `crew` | one seat per person who accepted: role, joined, released | `fact_crew_assignment` |
-| `issue_history` | every transition (audit trail) | `fact_ticket_event` |
-| `dependencies` | ticket A waits for ticket B; a parent waits for its department tickets | `ticket_dependency` |
-| `report_keys` | idempotency for duplicate reports | `report_key` |
+Real client data lives in the `public` schema. `run.py`, the chat CLI and the tests never touch it: each run builds a throwaway copy of the schema from `supabase/migrations/` (`er_run_…`, `er_chat_…`, `er_test_…`) and drops it at the end, so edits to the input file always apply and nothing is kept between runs.
 
-> **Supabase: in progress.** The design is decided (`docs/plans/2026-12-03-supabase-database-design-plan.md`, v4) and the build follows `docs/plans/2026-12-04-supabase-build-plan.md`. Step 1 is live on the `eventrelay` Supabase project as a **star schema** (v5): dimension tables `dim_client`, `dim_site`, `dim_location`, `dim_department`, `dim_member`, `dim_date` around fact tables `fact_ticket`, `fact_crew_offer`, `fact_crew_assignment`, `fact_ticket_event`, `fact_ticket_review` (`supabase/migrations/`). Step 2 is live too: the five dashboard views (`v_founder_overview`, `v_client_dashboard`, `v_client_department_summary`, `v_crew_logbook`, `v_crew_worker_summary`) and Row Level Security read rules (founder sees every client; client admin and POC see their client; a worker sees tickets they were offered, crewed or raised; a reporter sees tickets they raised). Step 3 loaded demo data (`supabase/seed.sql`): Acme Chemicals (C001) with the workbook's 12 tickets and their offers, crew, reviews and events, plus four more client profiles. The views reproduce the sample workbook (`scripts/compare_workbook.py`). Step 4a changed the app's behaviour to per-ticket crews on the SQLite tables above, shaped like the Supabase facts. Step 4b moves `store.py` onto Supabase.
+| App idea | Supabase table |
+|---|---|
+| event: name, objective, organizer, POC | `dim_client` + its one `dim_site` (code `main`) |
+| department: name, what it handles, keywords, `crew_size`, `max_head_attempts`, offer and follow-up deadlines | `dim_department` |
+| location and its aliases | `dim_location` |
+| crew (rank = offer order, available, `can_lead`); organizer, POC and reporters | `dim_member` (roles `worker`, `client_admin`, `poc`, `reporter`) |
+| the ticket: status, crew head, crew size target, milestones, `reopen_count`, deadlines, SLA due time, version, escalation, parent flag | `fact_ticket` |
+| one role offered to one person (offered / accepted / rejected / expired / withdrawn) | `fact_crew_offer` |
+| one seat per person who accepted | `fact_crew_assignment` (a trigger keeps the ticket's crew head in step) |
+| every transition (audit trail, append-only) | `fact_ticket_event` |
+| ticket A waits for ticket B; a parent waits for its department tickets | `ticket_dependency` |
+| duplicate-report protection | `report_key` |
+| chat short-term memory per person | `conversation_state` |
+| messages that a person should receive (crew offer, role confirmed, escalation, ticket update) | `notification` (recorded; nobody delivers them until the web UI) |
+
+Each change is one transaction that takes a per-client lock, so two messages about the same event never interleave. A ticket's SLA due time comes from the department's target for its priority (`department_sla`), else the department's `sla_minutes`.
+
+> **Supabase: in progress.** The design is decided (`docs/plans/2026-12-03-supabase-database-design-plan.md`, v4) and the build follows `docs/plans/2026-12-04-supabase-build-plan.md`. Step 1 is live on the `eventrelay` Supabase project as a **star schema** (v5): dimension tables `dim_client`, `dim_site`, `dim_location`, `dim_department`, `dim_member`, `dim_date` around fact tables `fact_ticket`, `fact_crew_offer`, `fact_crew_assignment`, `fact_ticket_event`, `fact_ticket_review` (`supabase/migrations/`). Step 2 is live too: the five dashboard views (`v_founder_overview`, `v_client_dashboard`, `v_client_department_summary`, `v_crew_logbook`, `v_crew_worker_summary`) and Row Level Security read rules (founder sees every client; client admin and POC see their client; a worker sees tickets they were offered, crewed or raised; a reporter sees tickets they raised). Step 3 loaded demo data (`supabase/seed.sql`): Acme Chemicals (C001) with the workbook's 12 tickets and their offers, crew, reviews and events, plus four more client profiles. The views reproduce the sample workbook (`scripts/compare_workbook.py`). Step 4a changed the app's behaviour to per-ticket crews. Step 4b moved `store.py` onto Supabase: the app now reads and writes these tables directly (migration `app_store_columns` added the few columns it needed: site objective, organizer and POC, parent flag, resume status, follow-up deadline, and one offer per person per ticket).
 
 ---
 
@@ -231,7 +236,7 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 
 | Piece | Purpose | Free option |
 |---|---|---|
-| **Supabase** (schema decided; being built) | Persistent shared database | Supabase free tier |
+| **Supabase** (schema, views and the app store on Postgres are built; dashboards and sign-in next) | Persistent shared database | Supabase free tier |
 | **FastAPI** service | One API for the web chat, the bot and the cron ping | open source |
 | **Own web UI** (last step; Telegram dropped) | Reporters report; crews get offers with Accept/Decline buttons | free |
 | **Web chat** | Report and track issues in a browser; organizer view | served by FastAPI |
@@ -247,9 +252,9 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 - **A crew head is never promoted from inside the crew.** If the crew head declines and the only other person who can lead already holds a crew-member offer on the same ticket, the ticket escalates instead of moving that person up. Worth revisiting with real plant rosters.
 - **Escalated tickets recover only through the deadline check.** When someone who can lead becomes free, the next `tick` offers them the crew-head role. The POC has no chat action to pick a crew head by hand yet.
 - Roster availability changes (`set_availability`) and deadline changes (`configure_timeouts`) exist in the store, but **no chat action exposes them**.
-- Escalations and organizer reviews are recorded, but **no human is notified** yet. That arrives with our own web UI and notifications.
+- Escalations, offers and updates are written to the `notification` table, but **no human is notified** yet. Delivery arrives with our own web UI.
 - Crew and POC commands need the ticket reference (`accept ER-…`); only the reporter's own last ticket is remembered by the chat.
-- SLA targets per priority (`department_sla` in Supabase) are not in the SQLite store; they arrive with step 4b.
+- **Runs are slow over the internet.** Every step is a round trip to the Supabase pooler (about 30 ms from here), so the full wedding example takes about a minute and the full test suite about a quarter of an hour. A hosted API next to the database will not have this cost.
 - In a run, issues are processed **one after another**, so a crew member is never busy with two tickets at once. Concurrent tickets will matter once real people are involved.
 
 ---
@@ -266,3 +271,4 @@ Free-tier limits change often. Check your real limits in Google AI Studio and th
 | 2026-12-04 | Supabase build step 2: the founder, client and crew dashboard views (with the department and worker summaries) and the read rules for who sees what. Views show the sample workbook's columns and labels. After code review, the client dashboard and department summary are limited to founders, client admins and POCs, and new private functions are closed by default. 80 of 80 access checks pass (`tests/sql/test_rls.sql`), plus 36 of 36 schema checks. No app behaviour change yet. |
 | 2026-12-04 | Supabase build step 3: demo data seeded (`supabase/seed.sql`, Acme Chemicals C001 plus C002-C005 profiles). `scripts/compare_workbook.py` diffs the five views against the sample workbook inside the database: 1058 cells and 103 column names, 0 unexpected differences (15 known: per-person work hours, and SLA labels of tickets that were still open when the workbook was exported). Dev tools now install from `requirements-dev.txt`. No app behaviour change yet. |
 | 2026-12-07 | **Supabase build step 4a: per-ticket crew formation, still on SQLite.** A report now forms a crew: the crew-head role (people with `can_lead`) and `crew_size` crew-member roles are offered in parallel; work starts when the crew head accepts; members never block; a rejection or timeout offers that role to the next free person; no crew head after `max_head_attempts` escalates to the POC while free leads keep being asked; a reopen releases crew who took other work meanwhile. The crew head marks the work resolved and **the POC (or organizer) closes or reopens it**, which replaces reporter confirmation. The `start` step is gone. Two-department problems become a parent ticket plus one child per department. Statuses are now `forming_crew` / `in_progress` / `awaiting_poc` / `closed` / `blocked`; priorities are `low` / `medium` / `high` / `critical`. The input file gains `poc`, `crew_size`, `max_head_attempts`, `can_lead` and `poc_outcome` (which replaces `reporter_outcome`). 118 tests pass. |
+| 2026-12-08 | **Supabase build step 4b: the store runs on Postgres (Supabase) through psycopg; SQLite is gone.** The connection string comes from `EVENTRELAY_DATABASE_URL` in `.env` (session pooler). `run.py`, the chat CLI and the tests each build a throwaway `er_*` schema from `supabase/migrations` and drop it afterwards, so real client data in `public` is never touched; only `er_*` schemas can be created or dropped, and the build stops if a migration still names the real schemas. Chat memory now lives in `conversation_state`. Tickets get an SLA due time, and crew offers, role changes, ticket updates and escalations are written as notification rows. A new migration adds the columns the app needs. After code review: fewer round trips to the database (set-based queries, pipelined reads, cached event profile), the overview and pending-offer lists skip closed tickets, the roster shows who is busy, idle pooled connections are checked before reuse, and a wrong database URL fails fast with the real reason. Ticket behaviour is unchanged. 123 tests pass against Supabase. |
