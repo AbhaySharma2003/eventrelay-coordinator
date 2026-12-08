@@ -31,7 +31,7 @@ Use the actual model, platform, and support records. Do not insert invented API 
 
 Track clarification rounds, unstructured updates, five-agent invocation volume, retries, retained history, and multi-day duration. Deterministic status transitions should not require unnecessary LLM calls. Include onboarding and support time even if founders currently provide it themselves. A subscription's economics depend on both events used and cost per event; unused allowances are not evidence of successful adoption.
 
-Current architecture (MVP): one Python service with LangGraph orchestration around a deterministic issue store, free-tier LLMs (Gemini, then Groq) for language understanding, and an input file for event setup. Planned: Supabase (Postgres), a Telegram bot and a web chat, hosted on a free tier. See [PRODUCT_FLOW.md](PRODUCT_FLOW.md). Deployment and real-crew behaviour must be verified before a customer-facing pilot is promised.
+Current architecture (MVP): one Python service with LangGraph orchestration around a deterministic ticket store on Supabase (Postgres, free tier), free-tier LLMs (Gemini, then Groq) for language understanding, and an input file for event setup. Planned: our own web app with founder, client and crew dashboards, hosted on a free tier. See [PRODUCT_FLOW.md](PRODUCT_FLOW.md). Deployment and real-crew behaviour must be verified before a customer-facing pilot is promised.
 
 ## Main commercial risks
 

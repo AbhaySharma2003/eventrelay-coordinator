@@ -36,6 +36,13 @@ _LEFTOVER = re.compile(r'(?i)"?\b(public|private)\b"?\s*\.|\bsearch_path\b[^;\n]
 _pools: dict[tuple[str, str], ConnectionPool] = {}
 _pools_lock = threading.Lock()
 _IDLE_CHECK_SECONDS = 10
+# A stuck query or an abandoned transaction must not hold the per-client lock forever.
+_STATEMENT_TIMEOUT = "30s"
+_IDLE_IN_TRANSACTION_TIMEOUT = "60s"
+# Scratch schemas are labelled with their creation time, so ones left behind by a
+# killed run can be dropped by a later run. Unlabelled schemas are never touched.
+_SCRATCH_LABEL = "eventrelay scratch schema, created at unix time "
+_STALE_AFTER_SECONDS = 24 * 3600
 _returned_at: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
@@ -76,6 +83,9 @@ def pool(url: str, schema: str) -> ConnectionPool:
 
         def configure(conn):
             conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            conn.execute(sql.SQL("SET statement_timeout TO {}").format(sql.Literal(_STATEMENT_TIMEOUT)))
+            conn.execute(sql.SQL("SET idle_in_transaction_session_timeout TO {}").format(
+                sql.Literal(_IDLE_IN_TRANSACTION_TIMEOUT)))
             conn.commit()
 
         created = ConnectionPool(url, min_size=1, max_size=4, open=True, timeout=60,
@@ -150,10 +160,45 @@ def migration_script(schema: str) -> str:
     return "\n".join(parts)
 
 
+def stale_scratch_schemas(rows, now: float) -> list[str]:
+    """Names from ``(name, comment)`` rows that a run created over a day ago."""
+    stale = []
+    for name, comment in rows:
+        if not _SCRATCH_NAME.match(name) or name.endswith("_private"):
+            continue
+        if not comment or not comment.startswith(_SCRATCH_LABEL):
+            continue
+        try:
+            created = float(comment[len(_SCRATCH_LABEL):])
+        except ValueError:
+            continue
+        if now - created > _STALE_AFTER_SECONDS:
+            stale.append(name)
+    return stale
+
+
+def drop_stale_scratch_schemas(url: str) -> list[str]:
+    """Drop scratch schemas left behind by runs that were killed. Best effort."""
+    try:
+        with psycopg.connect(url, autocommit=True, prepare_threshold=None) as conn:
+            rows = conn.execute(
+                r"""SELECT nspname, obj_description(oid, 'pg_namespace')
+                    FROM pg_namespace WHERE nspname LIKE 'er\_%'""").fetchall()
+        stale = stale_scratch_schemas(rows, time.time())
+        for name in stale:
+            drop_schema(url, name)
+        return stale
+    except psycopg.Error:
+        return []
+
+
 def create_schema(url: str, schema: str) -> None:
     _check_scratch(schema)
+    drop_stale_scratch_schemas(url)
     with psycopg.connect(url, autocommit=False, prepare_threshold=None) as conn:
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        conn.execute(sql.SQL("COMMENT ON SCHEMA {} IS {}").format(
+            sql.Identifier(schema), sql.Literal(f"{_SCRATCH_LABEL}{time.time():.0f}")))
         conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
         conn.execute(migration_script(schema))
         conn.commit()

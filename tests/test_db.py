@@ -32,6 +32,20 @@ class ScratchSchemaTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     db.migration_script("er_check_1")
 
+    def test_only_labelled_scratch_schemas_older_than_a_day_are_cleaned_up(self):
+        now = 1_000_000.0
+        day = 24 * 3600
+        label = db._SCRATCH_LABEL
+        rows = [
+            ("er_run_old", f"{label}{now - day - 1:.0f}"),       # left by a killed run
+            ("er_run_old_private", f"{label}{now - day - 1:.0f}"),  # dropped with its parent
+            ("er_run_new", f"{label}{now - 60:.0f}"),            # still running
+            ("er_manual", None),                                 # not ours: no label
+            ("er_odd", f"{label}yesterday"),                     # unreadable label
+            ("public", f"{label}0"),                             # never a scratch name
+        ]
+        self.assertEqual(db.stale_scratch_schemas(rows, now), ["er_run_old"])
+
 
 if __name__ == "__main__":
     unittest.main()

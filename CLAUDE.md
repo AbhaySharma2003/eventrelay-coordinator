@@ -15,6 +15,7 @@ B2B AI coordination for high-operations businesses (chemical plants are the lead
 
 ## Workflow
 - Plans in `docs/plans/`, lessons in `docs/solutions/` (compound engineering skills: ce-plan, ce-work, ce-code-review, ce-compound).
+- `docs/solutions/`: lessons from past problems (bugs, patterns, decisions), one folder per category, each with YAML front matter (`module`, `tags`, `problem_type`). Relevant when working in an area a lesson covers.
 - Update `docs/PRODUCT_FLOW.md` with every behaviour change.
 - Run tests: `.\.venv\Scripts\python -m unittest discover -s tests -v`
 - Windows machine, PowerShell, Python 3.13 venv in `.venv`.

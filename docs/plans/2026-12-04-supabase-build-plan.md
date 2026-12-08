@@ -102,6 +102,7 @@ Split into two commits, so the tests pass after each one:
   - Migration `20261207043607_app_store_columns`: `dim_site` objective, synthetic flag, organizer and POC; `fact_ticket` parent flag, resume status, follow-up deadline (with two checks); one offer per person per ticket.
   - `run.py`, the chat CLI and the tests each work in their own `er_*` scratch schema, dropped at the end. Tests skip when no URL is set.
   - Code review fixes (2026-12-08): crew candidates, the roster and history writes each run as one set-based query instead of one query per person; the tick only visits tickets with an empty role; the overview and pending-offer lists skip closed tickets; only `er_*` schemas can be created or dropped, and the build stops if a migration still names `public`/`private`; the pool waits for its first connection and shows the real error on a bad URL. New tests cover notification rows, open-only lists, the busy roster, a missing schema and the scratch-schema guards (`tests/test_db.py`).
+  - Hardening (2026-12-08): pooled connections get `statement_timeout` 30 s and `idle_in_transaction_session_timeout` 60 s; scratch schemas carry a creation-time comment and labelled ones older than 24 h are dropped when the next one is built.
   - Results: 123 tests pass against Supabase (about 13 minutes over the network, down from 26 before the review fixes); `python run.py` and `examples/full_wedding_example.toml` run end to end. The GitHub Actions `postgres:17` job is not set up yet.
 
 ## What I need from you
