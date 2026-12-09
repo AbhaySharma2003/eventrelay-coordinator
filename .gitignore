@@ -4,11 +4,7 @@ __pycache__/
 *.pyc
 data/*
 !data/.gitkeep
+output/
 *.log
-.avctl/
-.uagents/
 *.db
 *.db-*
-# Deployment copies are generated from the reviewed eventrelay/ source.
-hosted/*/*.py
-!hosted/*/agent.py

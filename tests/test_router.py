@@ -1,32 +1,32 @@
 """Integration checks for chat ownership, clarification and state-changing actions."""
 
 import os
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
 from eventrelay.router import ConversationService, local_intent
-from eventrelay.store import EventStore
+
+from tests.pg import fresh_store
+
+
+def head_offer(issue):
+    return next((offer["staff_id"] for offer in issue["offers"] if offer["role"] == "crew_head"), None)
 
 
 class RouterTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("EVENTRELAY_TEST_TEMP"))
-        root = Path(self.temp.name)
-        self.store = EventStore(root / "events.db")
+        self.store = fresh_store()
         self.store.seed_demo()
-        self.service = ConversationService(root / "conversations.db", self.store)
+        self.service = ConversationService(self.store)
         self.environment = patch.dict(os.environ, {"EVENTRELAY_DEMO_MODE": "0"})
         self.environment.start()
 
     def tearDown(self):
         self.environment.stop()
-        self.temp.cleanup()
 
     def report(self, actor="reporter_alice", request_id="report-1", **changes):
         intent = {"action": "report", "summary": "The microphone is silent at the Stage.",
-                  "category": "audio", "location": "Stage", "priority": "normal"}
+                  "category": "audio", "location": "Stage", "priority": "medium"}
         intent.update(changes)
         return self.service.handle(actor, intent["summary"], intent=intent, request_id=request_id)
 
@@ -34,14 +34,15 @@ class RouterTests(unittest.TestCase):
         intent = {"action": action, "issue_id": issue_id, **extra}
         return self.service.handle(actor, "selected action", intent=intent)
 
-    def waiting_for_confirmation(self, actor="reporter_alice"):
-        issue = self.report(actor=actor)["issue"]
-        staff = issue["offered_to"]
-        issue = self.action(staff, issue["issue_id"], "accept", version=issue["version"])["issue"]
-        issue = self.action(staff, issue["issue_id"], "start", version=issue["version"])["issue"]
-        issue = self.action(staff, issue["issue_id"], "done", version=issue["version"],
+    def resolved(self, actor="reporter_alice", request_id="report-1"):
+        """A ticket the crew head (Ravi) has marked resolved, waiting for the POC."""
+        issue = self.report(actor=actor, request_id=request_id)["issue"]
+        head = head_offer(issue)
+        issue = self.action(head, issue["issue_id"], "accept")["issue"]
+        self.assertEqual("in_progress", issue["status"])
+        issue = self.action(head, issue["issue_id"], "done", version=issue["version"],
                             note="Crew reports that a replacement microphone has been tested.")["issue"]
-        self.assertEqual("awaiting_confirmation", issue["status"])
+        self.assertEqual("awaiting_poc", issue["status"])
         return issue
 
     def test_ambiguous_water_does_not_dispatch_then_native_form_preserves_report(self):
@@ -60,8 +61,8 @@ class RouterTests(unittest.TestCase):
         self.assertEqual("Dining Hall", issue["location"])
         self.assertEqual("drinking_water", issue["category"])
         self.assertEqual("reporter_alice", issue["reporter_id"])
-        self.assertEqual("staff_arun", issue["offered_to"])
-        self.assertIsNone(issue["assigned_to"])
+        self.assertEqual("staff_arun", head_offer(issue))
+        self.assertIsNone(issue["crew_head_id"])
 
     def test_missing_category_and_location_require_both_before_assignment(self):
         response = self.service.handle("reporter_alice", "Something is wrong.")
@@ -143,7 +144,7 @@ class RouterTests(unittest.TestCase):
         response = self.service.handle("reporter_alice", "The speaker at the Stage says 'what can you do' but has no sound.")
         self.assertEqual("audio", response["issue"]["category"])
         self.assertEqual("Stage", response["issue"]["location"])
-        self.assertEqual("staff_ravi", response["issue"]["offered_to"])
+        self.assertEqual("staff_ravi", head_offer(response["issue"]))
 
     def test_asi_clarification_enriches_the_original_ambiguous_report(self):
         original = "Water issue in the Dining Hall."
@@ -206,15 +207,15 @@ class RouterTests(unittest.TestCase):
         issue = self.service.handle("reporter_alice", "Entrance")["issue"]
         self.assertEqual(pending["summary"], issue["summary"])
 
-    def test_confirmation_instructions_never_close_a_completed_issue(self):
-        issue = self.waiting_for_confirmation()
+    def test_confirmation_instructions_never_close_a_resolved_issue(self):
+        issue = self.resolved()
         response = self.service.handle("reporter_alice", "I've checked on site and the water supply is restored — how do I confirm the issue as resolved?")
-        self.assertIn("same conversation", response["text"])
-        self.assertIn("awaiting confirmation", response["text"])
+        self.assertIn("the POC, or the organizer, checks the work", response["text"])
+        self.assertIn("Awaiting POC check", response["text"])
         self.assertEqual([], response["offers"])
         self.assertNotIn("issue", response)
         current = self.store.issue(issue["issue_id"])
-        self.assertEqual("awaiting_confirmation", current["status"])
+        self.assertEqual("awaiting_poc", current["status"])
         self.assertEqual(issue["version"], current["version"])
 
     def test_escalation_question_requests_reference_without_changing_the_issue(self):
@@ -243,10 +244,10 @@ class RouterTests(unittest.TestCase):
         self.assertEqual("unknown_issue", response["code"])
 
     def test_open_overview_filters_private_and_closed_issues_without_mutation(self):
+        closed = self.resolved(request_id="alice-closed")
+        self.action("poc_demo", closed["issue_id"], "confirm")
         own = self.report(request_id="alice-open")["issue"]
         hidden = self.report(actor="reporter_bob", request_id="bob-open", category="cleanup", location="Entrance")["issue"]
-        closed = self.waiting_for_confirmation()
-        self.action("reporter_alice", closed["issue_id"], "confirm")
         self.service.handle("reporter_alice", "Water issue in the Dining Hall.", request_id="pending-list")
         before_state = self.service._state("reporter_alice")
         before_issues = self.store.list_issues("wedding-demo")
@@ -377,7 +378,7 @@ class RouterTests(unittest.TestCase):
         requested = self.service.handle("reporter_alice", prompt, request_id="authorized-review")
         self.assertTrue(requested["issue"]["escalated"])
         self.assertEqual(issue["status"], requested["issue"]["status"])
-        self.assertEqual(issue["offered_to"], requested["issue"]["offered_to"])
+        self.assertEqual(issue["offers"], requested["issue"]["offers"])
         self.assertEqual(issue["version"], requested["issue"]["version"])
         self.assertEqual([], requested["offers"])
         self.assertEqual(before_state, self.service._state("reporter_alice"))
@@ -415,98 +416,104 @@ class RouterTests(unittest.TestCase):
         self.assertEqual("cleanup", response["issue"]["category"])
         self.assertEqual("Entrance", response["issue"]["location"])
 
-    def test_cleanup_without_available_crew_explains_actual_organizer_escalation(self):
+    def test_cleanup_without_a_free_crew_head_explains_the_escalation_to_the_poc(self):
         os.environ["EVENTRELAY_DEMO_MODE"] = "1"
-        for index in range(2):
-            issue = self.report(category="cleanup", location="Dining Hall",
-                                summary="A spill needs cleanup in the Dining Hall.", request_id=f"busy-cleanup-{index}")["issue"]
-            self.action(issue["offered_to"], issue["issue_id"], "accept")
+        issue = self.report(category="cleanup", location="Dining Hall",
+                            summary="A spill needs cleanup in the Dining Hall.", request_id="busy-cleanup")["issue"]
+        self.action("staff_meena", issue["issue_id"], "accept")
         response = self.report(category="cleanup", location="Dining Hall",
                                summary="Another spill needs cleanup in the Dining Hall.", request_id="no-cleanup-capacity")
         issue = response["issue"]
-        self.assertEqual("escalated", issue["status"])
-        self.assertEqual("no_available_staff", issue["escalation_reason"])
-        self.assertIsNone(issue["assigned_to"])
+        self.assertEqual("forming_crew", issue["status"])
+        self.assertEqual("no_crew_head", issue["escalation_reason"])
+        self.assertIsNone(issue["crew_head_id"])
         self.assertEqual([], response["offers"])
         self.assertIn(issue["issue_id"], response["text"])
-        self.assertIn("No eligible configured cleanup crew is currently available", response["text"])
-        self.assertIn("escalated for organizer attention", response["text"])
-        self.assertIn("nobody has accepted", response["text"])
+        self.assertIn("No Housekeeping crew head has accepted", response["text"])
+        self.assertIn("escalated to the POC", response["text"])
+        self.assertIn("Work has not started", response["text"])
         self.assertIn("DEMO: synthetic", response["text"])
-        self.assertNotIn("no_available_staff", response["text"])
+        self.assertNotIn("no_crew_head", response["text"])
 
     def test_public_reporter_cannot_accept_decline_or_complete_as_crew(self):
         issue = self.report()["issue"]
-        for action in ("accept", "decline", "start", "done"):
+        for action in ("accept", "decline", "done"):
             response = self.action("reporter_alice", issue["issue_id"], action,
-                                   staff_id=issue["offered_to"], note="I claim this is complete.")
+                                   staff_id=head_offer(issue), note="I claim this is complete.")
             self.assertEqual("wrong_actor", response["code"])
             current = self.store.issue(issue["issue_id"])
-            self.assertEqual("offered", current["status"])
-            self.assertIsNone(current["assigned_to"])
+            self.assertEqual("forming_crew", current["status"])
+            self.assertIsNone(current["crew_head_id"])
+        self.assertEqual("unsupported_action", self.action("staff_ravi", issue["issue_id"], "start")["code"])
 
-    def test_authenticated_staff_can_accept_and_the_original_reporter_can_close(self):
-        issue = self.waiting_for_confirmation()
+    def test_the_crew_head_resolves_and_only_the_poc_or_organizer_closes(self):
+        issue = self.resolved()
         self.assertEqual("Crew reports that a replacement microphone has been tested.", issue["completion_note"])
-        response = self.action("reporter_alice", issue["issue_id"], "confirm", version=issue["version"])
+        refused = self.action("reporter_alice", issue["issue_id"], "confirm", version=issue["version"])
+        self.assertEqual("wrong_actor", refused["code"])
+        response = self.action("poc_demo", issue["issue_id"], "confirm", version=issue["version"])
         self.assertEqual("closed", response["issue"]["status"])
         events = [entry["event"] for entry in response["issue"]["events"]]
-        self.assertIn("accepted", events)
-        self.assertIn("completion_reported", events)
-        self.assertEqual("confirmed_closed", events[-1])
+        self.assertIn("crew_head_accepted", events)
+        self.assertIn("crew_resolved", events)
+        self.assertEqual("closed", events[-1])
+        self.assertIn("The POC closed it", response["text"])
 
     def test_json_actor_and_reporter_fields_cannot_override_transport_identity(self):
         response = self.service.handle("reporter_bob", "untrusted report", intent={
             "action": "report", "summary": "The Stage microphone is silent.",
-            "category": "audio", "location": "Stage", "priority": "normal",
+            "category": "audio", "location": "Stage", "priority": "medium",
             "actor": "organizer_demo", "actor_id": "organizer_demo", "reporter_id": "organizer_demo",
         }, request_id="forged-report")
         issue = response["issue"]
         self.assertEqual("reporter_bob", issue["reporter_id"])
         response = self.service.handle("reporter_bob", "forged crew action", intent={
-            "action": "accept", "issue_id": issue["issue_id"], "staff_id": issue["offered_to"],
+            "action": "accept", "issue_id": issue["issue_id"], "staff_id": head_offer(issue),
             "actor": "staff_ravi", "actor_id": "staff_ravi",
         })
         self.assertEqual("wrong_actor", response["code"])
-        self.assertIsNone(self.store.issue(issue["issue_id"])["assigned_to"])
+        self.assertIsNone(self.store.issue(issue["issue_id"])["crew_head_id"])
 
     def test_staff_cannot_claim_another_staff_identity_even_in_demo_mode(self):
         os.environ["EVENTRELAY_DEMO_MODE"] = "1"
         issue = self.report()["issue"]
         response = self.action("staff_sara", issue["issue_id"], "accept", staff_id="staff_ravi")
         self.assertEqual("wrong_actor", response["code"])
-        self.assertEqual("offered", self.store.issue(issue["issue_id"])["status"])
+        self.assertEqual("forming_crew", self.store.issue(issue["issue_id"])["status"])
 
     def test_demo_staff_actions_are_labelled_but_do_not_grant_reporter_closure(self):
         os.environ["EVENTRELAY_DEMO_MODE"] = "1"
         issue = self.report()["issue"]
-        response = self.action("reporter_alice", issue["issue_id"], "accept", staff_id=issue["offered_to"])
+        response = self.action("reporter_alice", issue["issue_id"], "accept", staff_id=head_offer(issue))
         self.assertIn("Simulated staff action", response["text"])
+        self.assertIn("Demo: Sara accepts (crew member)",
+                      [cta["label"] for cta in response["card"]["payload"]["ctas"]])
         issue = response["issue"]
-        issue = self.action("reporter_alice", issue["issue_id"], "done", staff_id=issue["assigned_to"],
+        issue = self.action("reporter_alice", issue["issue_id"], "done", staff_id=issue["crew_head_id"],
                             note="Synthetic crew reports completion.")["issue"]
-        response = self.action("reporter_bob", issue["issue_id"], "confirm", version=issue["version"])
-        self.assertEqual("wrong_actor", response["code"])
-        self.assertEqual("awaiting_confirmation", self.store.issue(issue["issue_id"])["status"])
+        for reporter in ("reporter_bob", "reporter_alice"):
+            response = self.action(reporter, issue["issue_id"], "confirm", version=issue["version"])
+            self.assertEqual("wrong_actor", response["code"])
+        self.assertEqual("awaiting_poc", self.store.issue(issue["issue_id"])["status"])
         response = self.action("organizer_demo", issue["issue_id"], "confirm", version=issue["version"])
         self.assertEqual("closed", response["issue"]["status"])
 
     def test_stale_confirmation_card_cannot_close_a_later_completion(self):
-        issue = self.waiting_for_confirmation()
+        issue = self.resolved()
         old_version = issue["version"]
         issue_id = issue["issue_id"]
-        reopened = self.action("reporter_alice", issue_id, "reopen", version=old_version,
+        reopened = self.action("poc_demo", issue_id, "reopen", version=old_version,
                                note="The microphone still cuts out.")["issue"]
         self.assertEqual(issue_id, reopened["issue_id"])
-        staff = reopened["offered_to"]
-        accepted = self.action(staff, issue_id, "accept", version=reopened["version"])["issue"]
-        current = self.action(staff, issue_id, "done", version=accepted["version"],
+        self.assertEqual(("in_progress", "staff_ravi", 1),
+                         (reopened["status"], reopened["crew_head_id"], reopened["reopen_count"]))
+        current = self.action("staff_ravi", issue_id, "done", version=reopened["version"],
                               note="Crew reports a second fix.")["issue"]
         self.assertGreater(current["version"], old_version)
-        stale = self.action("reporter_alice", issue_id, "confirm", version=old_version)
+        stale = self.action("poc_demo", issue_id, "confirm", version=old_version)
         self.assertEqual("stale_version", stale["code"])
-        self.assertEqual("awaiting_confirmation", self.store.issue(issue_id)["status"])
-        closed = self.action("reporter_alice", issue_id, "confirm", version=current["version"])
+        self.assertEqual("awaiting_poc", self.store.issue(issue_id)["status"])
+        closed = self.action("poc_demo", issue_id, "confirm", version=current["version"])
         self.assertEqual("closed", closed["issue"]["status"])
 
     def test_clarification_and_last_issue_are_isolated_between_chats(self):
@@ -542,22 +549,80 @@ class RouterTests(unittest.TestCase):
         issue_id = issue["issue_id"]
         self.assertEqual("audio", local_intent("The microphone is silent at the Stage.")["category"])
         issue = self.service.handle("staff_ravi", f"accept {issue_id}")["issue"]
-        self.assertEqual("accepted", issue["status"])
-        issue = self.service.handle("staff_ravi", f"start {issue_id}")["issue"]
         self.assertEqual("in_progress", issue["status"])
+        self.assertEqual("unsupported_action", self.service.handle("staff_ravi", f"start {issue_id}")["code"])
+        issue = self.service.handle("staff_sara", f"accept {issue_id}")["issue"]
+        self.assertEqual(1, issue["members_joined"])
         issue = self.service.handle("staff_ravi", f"done {issue_id}: Replacement microphone tested.")["issue"]
         self.assertEqual("Replacement microphone tested.", issue["completion_note"])
-        issue = self.service.handle("reporter_alice", f"confirm {issue_id}")["issue"]
+        self.assertEqual("wrong_actor", self.service.handle("reporter_alice", f"confirm {issue_id}")["code"])
+        issue = self.service.handle("poc_demo", f"confirm {issue_id}")["issue"]
         self.assertEqual("closed", issue["status"])
+
+    def test_a_problem_for_two_departments_becomes_one_ticket_per_department(self):
+        response = self.report(summary="Speaker sparked and there is a spill at the Stage.",
+                               categories=["audio", "cleanup"], request_id="two-departments")
+        parent = response["issue"]
+        self.assertTrue(parent["is_parent"])
+        self.assertEqual("blocked", parent["status"])
+        self.assertEqual(["audio", "cleanup"], sorted(child["category"] for child in parent["dependencies"]))
+        self.assertIn("One ticket per department", response["text"])
+        self.assertEqual(3, len(self.store.list_issues("wedding-demo")))
 
     def test_context_and_pending_clarification_survive_service_restart(self):
         self.service.handle("reporter_alice", "Water issue in the Dining Hall.", request_id="persist-water")
-        resumed = ConversationService(self.service.path, self.store)
+        resumed = ConversationService(self.store)
         issue = resumed.handle("reporter_alice", '{"action":"report","category":"drinking_water"}')["issue"]
         self.assertEqual("Water issue in the Dining Hall.", issue["summary"])
         self.assertEqual("Dining Hall", issue["location"])
         self.assertEqual(1, len(self.store.list_issues("wedding-demo")))
 
+
+
+class CustomEventRouterTests(unittest.TestCase):
+    """A configured event drives routing, wording and validation."""
+
+    def setUp(self):
+        self.store = fresh_store()
+        self.store.configure_event(
+            "conf-1", "Tech conference", objective="Keep sessions running",
+            departments=[{"name": "AV Team", "handles": "projectors and microphones", "keywords": ["projector", "mic"]},
+                         {"name": "Catering", "handles": "coffee and snacks", "keywords": ["coffee", "snacks"]}],
+            locations=["Hall A", "Lobby"],
+            crew=[{"name": "Asha", "department_id": "av_team"}, {"name": "Dev", "department_id": "catering"}])
+        self.service = ConversationService(self.store, event_id="conf-1")
+        self.environment = patch.dict(os.environ, {"EVENTRELAY_DEMO_MODE": "0"})
+        self.environment.start()
+
+    def tearDown(self):
+        self.environment.stop()
+
+    def test_keywords_and_locations_come_from_the_event(self):
+        response = self.service.handle("reporter_x", "The projector is dead in hall a", request_id="p1")
+        self.assertEqual("av_team", response["issue"]["category"])
+        self.assertEqual("Hall A", response["issue"]["location"])
+        self.assertEqual("staff_asha", head_offer(response["issue"]))
+        self.assertIn("AV Team", response["text"])
+
+    def test_clarification_and_help_list_only_this_events_options(self):
+        response = self.service.handle("reporter_x", "Something is wrong", request_id="p2")
+        options = {field["name"]: [o["value"] for o in field["options"]] for field in response["card"]["payload"]["fields"]}
+        self.assertEqual(["av_team", "catering"], options["category"])
+        self.assertEqual(["Hall A", "Lobby"], options["location"])
+        help_text = self.service.handle("reporter_x", "help")["text"]
+        self.assertIn("coffee and snacks (Catering)", help_text)
+        self.assertIn("Hall A and Lobby", help_text)
+
+    def test_two_matching_departments_ask_instead_of_guessing(self):
+        response = self.service.handle("reporter_x", "Coffee spilled on the projector in the Lobby", request_id="p3")
+        self.assertNotIn("issue", response)
+        self.assertEqual(["category"], [field["name"] for field in response["card"]["payload"]["fields"]])
+
+    def test_wedding_categories_are_rejected_for_another_event(self):
+        response = self.service.handle("reporter_x", "x", intent={"action": "report", "summary": "Water out",
+                                                                  "category": "drinking_water", "location": "Lobby"})
+        self.assertNotIn("issue", response)
+        self.assertEqual([], self.store.list_issues("conf-1"))
 
 if __name__ == "__main__":
     unittest.main()

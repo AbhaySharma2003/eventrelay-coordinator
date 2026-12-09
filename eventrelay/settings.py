@@ -1,4 +1,4 @@
-"""Local settings, without printing credentials or agent seed material."""
+"""Local settings, without printing credentials."""
 
 from __future__ import annotations
 
@@ -21,11 +21,6 @@ def load_environment() -> None:
                 value = value[1:-1]
             if key and value:
                 os.environ.setdefault(key, value)
-
-
-def local_path(name: str, fallback: str) -> Path:
-    path = Path(os.environ.get(name, fallback))
-    return path if path.is_absolute() else ROOT / path
 
 
 def demo_mode() -> bool:
