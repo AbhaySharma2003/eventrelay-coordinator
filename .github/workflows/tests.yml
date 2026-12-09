@@ -10,6 +10,24 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A throwaway Postgres that lives only for this job. The real Supabase
+    # project is never used here; its URL stays in the local .env.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      EVENTRELAY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
@@ -18,7 +36,11 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
+      - name: Add the Supabase roles and auth stand-ins the migrations need
+        run: psql "$EVENTRELAY_DATABASE_URL" -v ON_ERROR_STOP=1 -f tests/sql/ci_supabase_stand_ins.sql
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Run the example input file end to end
         run: python run.py
+      - name: Run the full wedding example end to end
+        run: python run.py examples/full_wedding_example.toml
